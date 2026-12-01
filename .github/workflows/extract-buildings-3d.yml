@@ -215,7 +215,7 @@ jobs:
             python3 scripts/extract_buildings_3d.py --pbf "$BLDG_PBF" --out "$OUT_JSON" --city "$SLUG"
             rm -f "$BLDG_PBF"
 
-            if [ ! -s "$OUT_JSON" ]; then
+            if [ ! -s "$OUT_JSON" ] || ! jq -e '.features | length > 0' "$OUT_JSON" > /dev/null 2>&1; then
               echo "  [WARN] No buildings extracted for $SLUG"
               continue
             fi

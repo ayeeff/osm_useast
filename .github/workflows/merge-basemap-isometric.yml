@@ -1,0 +1,101 @@
+name: Merge Basemap into Isometric PMTiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Comma-separated city slugs or 'all' (uses scripts/iso-cities.json)"
+        required: true
+        default: "all"
+      style:
+        description: "Artstyle suffix (isometric, studioghibli, cyberpunk, sinosphere)"
+        required: true
+        default: "isometric"
+      min_zoom:
+        description: "Minimum basemap zoom to merge (< 12)"
+        required: false
+        default: "8"
+      chunk_size:
+        description: "Cities per parallel matrix job"
+        required: false
+        default: "3"
+      force:
+        description: "Re-merge even if minZoom <= min_zoom"
+        type: boolean
+        required: false
+        default: false
+      upload:
+        description: "Upload merged PMTiles to R2 globe"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      chunks: ${{ steps.plan.outputs.chunks }}
+      has_chunks: ${{ steps.plan.outputs.has_chunks }}
+    env:
+      REQ_CITIES: ${{ inputs.cities }}
+      CHUNK_SIZE: ${{ inputs.chunk_size }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: plan
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          req = os.environ.get("REQ_CITIES", "all").strip()
+          chunk_size = max(1, int(os.environ.get("CHUNK_SIZE", "3") or "3"))
+          if req.lower() == "all":
+              with open("scripts/iso-cities.json", "r", encoding="utf-8") as f:
+                  slugs = json.load(f)
+          else:
+              slugs = [s.strip().lower() for s in re.split(r"[\s,]+", req) if s.strip()]
+
+          chunks = [",".join(slugs[i:i+chunk_size]) for i in range(0, len(slugs), chunk_size)]
+          print(f"Planned {len(slugs)} cities into {len(chunks)} chunks: {chunks}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"chunks={json.dumps(chunks)}\n")
+              out.write(f"has_chunks={'true' if chunks else 'false'}\n")
+          PY
+
+  merge:
+    needs: plan
+    if: needs.plan.outputs.has_chunks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        chunk: ${{ fromJson(needs.plan.outputs.chunks) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install merge dependencies
+        run: |
+          npm install --no-save pmtiles@4.5.0 sharp@0.33.5 @aws-sdk/client-s3@3.700.0 playwright@latest maplibre-gl@6.6.0
+          npx playwright install chromium --with-deps
+
+      - name: Merge <minZoom=12 and missing tiles into -isometric.pmtiles
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node scripts/merge-basemap-into-isometric-pmtiles.mjs \
+            --cities "${{ matrix.chunk }}" \
+            --style "${{ inputs.style }}" \
+            --min-zoom "${{ inputs.min_zoom }}" \
+            --force "${{ inputs.force }}" \
+            --upload "${{ inputs.upload }}"

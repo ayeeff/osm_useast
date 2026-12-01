@@ -98,6 +98,14 @@ const PAL = {
     hillShadow: "#3a4a44", hillHi: "#f5e8cc", hillAcc: "#5e6e62",
     roadCase: "#2c2420", hwy: "#d97736", major: "#e8c882", med: "#d8cbb0", minor: "#bfb39b", rail: "#57483e",
   },
+  rainforest: {
+    waterMid: [59, 156, 143], waterRipple: [124, 208, 192],
+    waterHex: "#3b9c8f", waterOutline: "#1f6158",
+    earth: "#628e54", urban: "#769c64", industrial: "#6e875c", fallbackLand: "#5b854e",
+    forest: "#2d6e36", park: "#4fa347", sand: "#d9c89e", farm: "#7eb056",
+    hillShadow: "#1d3d24", hillHi: "#a8d482", hillAcc: "#3c6e40",
+    roadCase: "#1d2b22", hwy: "#c9643b", major: "#d9c29c", med: "#c2b08e", minor: "#a89c7e", rail: "#4a382b",
+  },
 }[${JSON.stringify(styleKey)}] || null;
 
 const pal = PAL;

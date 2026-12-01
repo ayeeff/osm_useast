@@ -59,14 +59,50 @@ export function writePmtilesV3(outputPath, tileRecords, opts) {
   }
 
   const metaGz = gzipSync(Buffer.from(JSON.stringify(opts.metadata || {}), "utf8"));
-  const rootDirGz = gzipSync(serializeDirectory(entries));
+  let rootDirGz = gzipSync(serializeDirectory(entries));
+  let leafBuffers = [];
+  let leafDirectoriesLength = 0;
+
+  // PMTiles v3 clients fetch bytes 0..16383 for header + root directory; split into leaf dirs if > 16257B.
+  if (rootDirGz.length > 16257) {
+    let leafSize = 4096;
+    while (leafSize <= entries.length) {
+      const chunks = [];
+      const rootEntries = [];
+      let leafOffset = 0;
+      for (let i = 0; i < entries.length; i += leafSize) {
+        const slice = entries.slice(i, i + leafSize);
+        const gz = gzipSync(serializeDirectory(slice));
+        chunks.push(gz);
+        rootEntries.push({
+          tileId: slice[0].tileId,
+          runLength: 0,
+          offset: leafOffset,
+          length: gz.length,
+        });
+        leafOffset += gz.length;
+      }
+      const candidateRootGz = gzipSync(serializeDirectory(rootEntries));
+      if (candidateRootGz.length <= 16257) {
+        rootDirGz = candidateRootGz;
+        leafBuffers = chunks;
+        leafDirectoriesLength = leafOffset;
+        break;
+      }
+      leafSize *= 2;
+    }
+    if (rootDirGz.length > 16257) {
+      throw new Error(`Root directory exceeds 16257 bytes even with leaf splitting (${rootDirGz.length})`);
+    }
+  }
 
   const HEADER_SIZE = 127;
   const rootDirectoryOffset = HEADER_SIZE;
   const rootDirectoryLength = rootDirGz.length;
   const jsonMetadataOffset = rootDirectoryOffset + rootDirectoryLength;
   const jsonMetadataLength = metaGz.length;
-  const tileDataOffset = jsonMetadataOffset + jsonMetadataLength;
+  const leafDirectoriesOffset = leafDirectoriesLength > 0 ? jsonMetadataOffset + jsonMetadataLength : 0;
+  const tileDataOffset = jsonMetadataOffset + jsonMetadataLength + leafDirectoriesLength;
   const tileDataLength = dataOffset;
 
   const header = new ArrayBuffer(HEADER_SIZE);
@@ -78,8 +114,8 @@ export function writePmtilesV3(outputPath, tileRecords, opts) {
   writeUint64LE(view, 16, rootDirectoryLength);
   writeUint64LE(view, 24, jsonMetadataOffset);
   writeUint64LE(view, 32, jsonMetadataLength);
-  writeUint64LE(view, 40, 0);
-  writeUint64LE(view, 48, 0);
+  writeUint64LE(view, 40, leafDirectoriesOffset);
+  writeUint64LE(view, 48, leafDirectoriesLength);
   writeUint64LE(view, 56, tileDataOffset);
   writeUint64LE(view, 64, tileDataLength);
   writeUint64LE(view, 72, entries.length);
@@ -106,6 +142,7 @@ export function writePmtilesV3(outputPath, tileRecords, opts) {
     fs.writeSync(fd, bytes);
     fs.writeSync(fd, rootDirGz);
     fs.writeSync(fd, metaGz);
+    for (const lb of leafBuffers) fs.writeSync(fd, lb);
     for (const e of entries) fs.writeSync(fd, e.data);
   } finally {
     fs.closeSync(fd);

@@ -16,6 +16,7 @@ import { S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand } from 
 import { FileSource, PMTiles, tileIdToZxy } from "pmtiles";
 import { writePmtilesV3, verifyPmtilesV3 } from "./lib/pmtiles-v3-writer.mjs";
 import { renderStyledBasemapTiles } from "./lib/pmtiles-merge-render.mjs";
+import { getPerimeterZ14Coords, featherAiPerimeterTiles } from "./lib/pmtiles-merge-feather.mjs";
 
 const args = process.argv.slice(2);
 const flag = (k, def) => {
@@ -208,6 +209,8 @@ async function processCity(s3, slug) {
     }
     console.log(`  Preserved ${tileMap.size} existing AI tiles (${aiZ14Map.size} at z14, discarded ${discardedBlank} blank, ${discardedOldSkirt} old skirt).`);
 
+    const perimeterList = getPerimeterZ14Coords(aiZ14Map);
+    const perimeterSet = new Set(perimeterList.map((p) => `${p.x}/${p.y}`));
     const base = await enumerateTiles(basePath);
     const neededByZoom = new Map();
     let z14Bounds = [1e9, 1e9, -1e9, -1e9];
@@ -223,12 +226,21 @@ async function processCity(s3, slug) {
         if (y > z14Bounds[3]) z14Bounds[3] = y;
         if (!sampleBaseZ14 && !aiZ14Map.has(`${x}/${y}`)) sampleBaseZ14 = { z, x, y };
       }
-      if (z === 14 && aiZ14Map.has(`${x}/${y}`)) continue;
+      // Skip interior AI z14 tiles; keep perimeter AI z14 tiles so we can feather AI over skirt
+      if (z === 14 && aiZ14Map.has(`${x}/${y}`) && !perimeterSet.has(`${x}/${y}`)) continue;
       if (!neededByZoom.has(z)) neededByZoom.set(z, []);
       neededByZoom.get(z).push({ x, y });
     }
 
-    await renderStyledBasemapTiles({ basePath, terrainPath, styleKey: STYLE, neededByZoom, outTileMap: tileMap });
+    const renderedSkirtMap = new Map();
+    await renderStyledBasemapTiles({ basePath, terrainPath, styleKey: STYLE, neededByZoom, outTileMap: renderedSkirtMap });
+    for (const [k, rec] of renderedSkirtMap.entries()) {
+      if (rec.z === 14 && aiZ14Map.has(`${rec.x}/${rec.y}`)) continue;
+      tileMap.set(k, rec);
+    }
+    if (perimeterList.length > 0) {
+      await featherAiPerimeterTiles({ tileMap, aiZ14Map, skirtZ14Map: renderedSkirtMap, perimeterList, featherPx: 64 });
+    }
     await compositeAiOverBase(tileMap, aiZ14Map, 13);
     await compositeAiOverBase(tileMap, aiZ14Map, 12);
 
@@ -238,6 +250,24 @@ async function processCity(s3, slug) {
       ? [sw[0], sw[1], ne[2], ne[3]]
       : [iso.h.minLon, iso.h.minLat, iso.h.maxLon, iso.h.maxLat];
 
+    // Compute exact geographic box bounds & center of the AI z14 footprint so clients can center on the AI box
+    let aiBoxBounds = null;
+    let aiBoxCenter = null;
+    if (aiZ14Map.size > 0) {
+      let ax0 = 1e9, ay0 = 1e9, ax1 = -1e9, ay1 = -1e9;
+      for (const t of aiZ14Map.values()) {
+        if (t.x < ax0) ax0 = t.x;
+        if (t.y < ay0) ay0 = t.y;
+        if (t.x > ax1) ax1 = t.x;
+        if (t.y > ay1) ay1 = t.y;
+      }
+      const asw = tileBounds(14, ax0, ay1);
+      const ane = tileBounds(14, ax1, ay0);
+      aiBoxBounds = [Number(asw[0].toFixed(6)), Number(asw[1].toFixed(6)), Number(ane[2].toFixed(6)), Number(ane[3].toFixed(6))];
+      aiBoxCenter = [Number(((aiBoxBounds[0] + aiBoxBounds[2]) / 2).toFixed(6)), Number(((aiBoxBounds[1] + aiBoxBounds[3]) / 2).toFixed(6))];
+      console.log(`  AI box center: [${aiBoxCenter[0]}, ${aiBoxCenter[1]}], bounds: [${aiBoxBounds.join(", ")}]`);
+    }
+
     const outPath = path.join(workDir, `${slug}-${STYLE}.merged.pmtiles`);
     writePmtilesV3(outPath, [...tileMap.values()], {
       minZoom: MIN_ZOOM,
@@ -245,9 +275,10 @@ async function processCity(s3, slug) {
       tileType: 4,
       bounds: fullBounds,
       centerZoom: iso.h.centerZoom || 16,
-      center: [iso.h.centerLon || (fullBounds[0] + fullBounds[2]) / 2, iso.h.centerLat || (fullBounds[1] + fullBounds[3]) / 2],
+      center: aiBoxCenter || [iso.h.centerLon || (fullBounds[0] + fullBounds[2]) / 2, iso.h.centerLat || (fullBounds[1] + fullBounds[3]) / 2],
       metadata: {
         ...(iso.meta || {}),
+        ...(aiBoxCenter ? { ai_center: aiBoxCenter, ai_bounds: aiBoxBounds } : {}),
         name: `${slug} Full-Metro ${STYLE} (Merged z${MIN_ZOOM}-z${iso.h.maxZoom || 16})`,
         format: "webp",
         type: "baselayer",

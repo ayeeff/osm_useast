@@ -75,12 +75,12 @@ const PAL = {
     roadCase: "#2b3440", hwy: "#e6b85c", major: "#f0e8d5", med: "#e2dac8", minor: "#cbc4b4", rail: "#475569",
   },
   studioghibli: {
-    waterMid: [77, 179, 162], waterRipple: [148, 220, 206],
-    waterHex: "#4db3a2", waterOutline: "#2b6e66",
-    earth: "#e6d8bd", urban: "#dfd0b4", industrial: "#d2c3a8", fallbackLand: "#d5c6ab",
-    forest: "#437544", park: "#86bd60", sand: "#efe2c0", farm: "#a8ca76",
-    hillShadow: "#3f6354", hillHi: "#faf4e2", hillAcc: "#6b8f72",
-    roadCase: "#243b47", hwy: "#e8a848", major: "#f3e9d2", med: "#e2d4b8", minor: "#d4c3a4", rail: "#3b5463",
+    waterMid: [54, 198, 200], waterRipple: [128, 234, 232],
+    waterHex: "#36c6c8", waterOutline: "#163b66",
+    earth: "#4f6d9e", urban: "#3d5e94", industrial: "#4b658c", fallbackLand: "#4b6999",
+    forest: "#2a7b6d", park: "#3ea688", sand: "#8fa9c4", farm: "#458886",
+    hillShadow: "#172d54", hillHi: "#dce6f5", hillAcc: "#3a5e91",
+    roadCase: "#13294d", hwy: "#f0dfe6", major: "#e6ebf5", med: "#cbd6e8", minor: "#a9bad4", rail: "#1d3a6b",
   },
   cyberpunk: {
     waterMid: [30, 62, 82], waterRipple: [68, 162, 192],
@@ -133,11 +133,17 @@ const roadColor = [
   ["medium_road", "secondary", "tertiary"], pal.med,
   pal.minor,
 ];
+const isGhibli = ${JSON.stringify(styleKey)} === "studioghibli";
+const landOpacity = isGhibli ? [
+  "match", ["get", "kind"],
+  ["forest", "wood", "national_park", "nature_reserve", "park", "grass", "meadow", "recreation_ground", "garden", "golf_course", "scrub", "wetland", "sand", "beach", "farmland", "orchard", "vineyard"], 0.84,
+  0.16,
+] : 0.92;
 const layers = [
   { id: "bg", type: "background", paint: { "background-color": pal.waterHex } },
   { id: "pm-earth", type: "fill", source: "pm", "source-layer": "earth", paint: { "fill-color": pal.earth } },
-  { id: "pm-landcover", type: "fill", source: "pm", "source-layer": "landcover", paint: { "fill-color": landColor, "fill-opacity": 0.92 } },
-  { id: "pm-landuse", type: "fill", source: "pm", "source-layer": "landuse", paint: { "fill-color": landColor, "fill-opacity": 0.92 } },
+  { id: "pm-landcover", type: "fill", source: "pm", "source-layer": "landcover", paint: { "fill-color": landColor, "fill-opacity": landOpacity } },
+  { id: "pm-landuse", type: "fill", source: "pm", "source-layer": "landuse", paint: { "fill-color": landColor, "fill-opacity": landOpacity } },
   { id: "pm-water", type: "fill", source: "pm", "source-layer": "water", filter: ["in", ["geometry-type"], ["literal", ["Polygon", "MultiPolygon"]]], paint: { "fill-color": pal.waterHex, "fill-outline-color": pal.waterOutline, "fill-opacity": 1.0 } },
   { id: "pm-water-lines", type: "line", source: "pm", "source-layer": "water", filter: ["in", ["geometry-type"], ["literal", ["LineString", "MultiLineString"]]], paint: { "line-color": pal.waterHex, "line-width": ["interpolate", ["linear"], ["zoom"], 8, 1.0, 12, 2.2, 14, 4.0] } },
   ${hasTerrain ? `{ id: "hillshade", type: "hillshade", source: "dem", paint: { "hillshade-shadow-color": pal.hillShadow, "hillshade-highlight-color": pal.hillHi, "hillshade-accent-color": pal.hillAcc, "hillshade-exaggeration": 0.36 } },` : ""}
@@ -179,12 +185,50 @@ function buildWaterPattern() {
   map.setPaintProperty("pm-water", "fill-pattern", "water-pat");
 }
 
+function buildGhibliUrbanPattern() {
+  const size = 128, c = document.createElement("canvas");
+  c.width = size; c.height = size;
+  const ctx = c.getContext("2d");
+  // Pale cool blush-white courtyard base (matches Option-2 Ghibli CBD gaps)
+  ctx.fillStyle = "#e6e2ec";
+  ctx.fillRect(0, 0, size, size);
+  let seed = 0x51a7c3d1;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+  const blues = ["#1d3c78", "#274c8f", "#345ea3", "#446eb3", "#234582"];
+  const accents = ["#c9737a", "#d68b92", "#e8dde4"];
+  for (let gy = 0; gy < size; gy += 8) {
+    for (let gx = 0; gx < size; gx += 8) {
+      const r = rnd();
+      const ox = gx + (rnd() > 0.5 ? 1 : 0);
+      const oy = gy + (rnd() > 0.5 ? 1 : 0);
+      const bw = r < 0.35 ? 6 : (r < 0.75 ? 5 : 4);
+      const bh = rnd() < 0.45 ? 6 : 5;
+      // Deep navy-cobalt ink outline / cast shadow
+      ctx.fillStyle = "#10244a";
+      ctx.fillRect(ox, oy, bw + 1, bh + 1);
+      // Roof fill: ~80% cobalt blues, ~11% soft coral/rose roof accents, ~9% pale blush highlight
+      const t = rnd();
+      ctx.fillStyle = t < 0.80 ? blues[Math.floor(rnd() * blues.length)] : accents[Math.floor(rnd() * accents.length)];
+      ctx.fillRect(ox, oy, bw, bh);
+      // Crisp top-left pixel highlight on roofs
+      if (t < 0.80 && rnd() < 0.55) {
+        ctx.fillStyle = "#9ab6dc";
+        ctx.fillRect(ox, oy, Math.max(2, bw - 2), 1);
+      }
+    }
+  }
+  const img = ctx.getImageData(0, 0, size, size);
+  map.addImage("ghibli-urban-pat", { width: size, height: size, data: new Uint8Array(img.data.buffer) }, { pixelRatio: 1 });
+  map.setPaintProperty("pm-earth", "fill-pattern", "ghibli-urban-pat");
+}
+
 const sliceCanvas = document.createElement("canvas");
 sliceCanvas.width = 512; sliceCanvas.height = 512;
 const sliceCtx = sliceCanvas.getContext("2d");
 
 map.once("load", () => {
   buildWaterPattern();
+  if (isGhibli) buildGhibliUrbanPattern();
   window.__ready = true;
 });
 

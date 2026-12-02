@@ -96,6 +96,12 @@ function tileBounds(z, x, y) {
   return [west, south, east, north];
 }
 
+const FALLBACK_BG = {
+  studioghibli: { r: 96, g: 122, b: 156, alpha: 1 },
+  cyberpunk: { r: 36, g: 46, b: 59, alpha: 1 },
+  rainforest: { r: 98, g: 142, b: 84, alpha: 1 },
+};
+
 async function compositeAiOverBase(baseTileMap, aiZ14Map, targetZoom) {
   const div = 2 ** (14 - targetZoom);
   const cellPx = 512 / div;
@@ -107,6 +113,7 @@ async function compositeAiOverBase(baseTileMap, aiZ14Map, targetZoom) {
     if (!buckets.has(bk)) buckets.set(bk, { px, py, children: [] });
     buckets.get(bk).children.push({ dx: t.x - px * div, dy: t.y - py * div, data: t.data });
   }
+  const bg = FALLBACK_BG[STYLE] || { r: 221, g: 213, b: 194, alpha: 1 };
   let patched = 0;
   for (const [bk, info] of buckets.entries()) {
     const baseRec = baseTileMap.get(bk);
@@ -117,7 +124,7 @@ async function compositeAiOverBase(baseTileMap, aiZ14Map, targetZoom) {
     }
     const baseImg = baseRec
       ? sharp(baseRec.data).resize(512, 512)
-      : sharp({ create: { width: 512, height: 512, channels: 4, background: { r: 221, g: 213, b: 194, alpha: 1 } } });
+      : sharp({ create: { width: 512, height: 512, channels: 4, background: bg } });
     const outBuf = await baseImg.composite(comps).webp({ quality: 82 }).toBuffer();
     baseTileMap.set(bk, { z: targetZoom, x: info.px, y: info.py, data: outBuf });
     patched++;
@@ -153,14 +160,38 @@ async function processCity(s3, slug) {
     }
 
     const iso = await enumerateTiles(isoPath);
+    const z15Set = new Set();
+    for (const [z, x, y] of iso.coords) {
+      if (z === 15) z15Set.add(`${x}/${y}`);
+    }
+    const hasZ15Child = (x, y) =>
+      z15Set.has(`${2 * x}/${2 * y}`) ||
+      z15Set.has(`${2 * x + 1}/${2 * y}`) ||
+      z15Set.has(`${2 * x}/${2 * y + 1}`) ||
+      z15Set.has(`${2 * x + 1}/${2 * y + 1}`);
+
     const tileMap = new Map();
     const aiZ14Map = new Map();
     let discardedBlank = 0;
+    let discardedOldSkirt = 0;
     for (const [z, x, y] of iso.coords) {
       if (z < 14) continue;
+      // When force-remerging an already-merged archive, drop previously baked z14 skirt tiles
+      // (which have no z15 AI children) so they are freshly re-rendered in the updated palette.
+      if (FORCE && z === 14 && z15Set.size > 0 && !hasZ15Child(x, y)) {
+        discardedOldSkirt++;
+        continue;
+      }
       const r = await iso.pm.getZxy(z, x, y);
       if (r && r.data) {
         const buf = Buffer.from(r.data);
+        if (z === 14 && FORCE && z15Set.size === 0 && STYLE === "studioghibli") {
+          try {
+            const st = await sharp(buf).stats();
+            const c = st.channels;
+            if (c.length >= 3 && c[0].mean > c[2].mean + 8) { discardedOldSkirt++; continue; }
+          } catch {}
+        }
         if (z === 14 && buf.byteLength < 4000) {
           try {
             const st = await sharp(buf).stats();
@@ -175,7 +206,7 @@ async function processCity(s3, slug) {
         if (z === 14) aiZ14Map.set(`${x}/${y}`, rec);
       }
     }
-    console.log(`  Preserved ${tileMap.size} existing AI tiles (${aiZ14Map.size} at z14, discarded ${discardedBlank} blank).`);
+    console.log(`  Preserved ${tileMap.size} existing AI tiles (${aiZ14Map.size} at z14, discarded ${discardedBlank} blank, ${discardedOldSkirt} old skirt).`);
 
     const base = await enumerateTiles(basePath);
     const neededByZoom = new Map();

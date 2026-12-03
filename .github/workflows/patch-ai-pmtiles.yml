@@ -1,0 +1,79 @@
+name: patch-ai-pmtiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Comma-separated city slugs (empty = all cities in this region with AI renders)"
+        required: false
+        default: ""
+        type: string
+      styles:
+        description: "Comma-separated styles or 'all' (isometric,studioghibli,cyberpunk,sinosphere,rainforest)"
+        required: false
+        default: "all"
+        type: string
+      force:
+        description: "Re-patch even if tiles already exist in PMTiles"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: patch-ai-pmtiles-${{ github.repository }}-${{ inputs.cities || 'all' }}-${{ inputs.styles || 'all' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      has_jobs: ${{ steps.plan.outputs.has_jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3
+      - id: plan
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          node scripts/patch_ai_pmtiles.mjs \
+            --plan \
+            --cities "${{ inputs.cities }}" \
+            --styles "${{ inputs.styles }}" \
+            --out jobs.json
+          echo "jobs=$(cat jobs.json)" >> "$GITHUB_OUTPUT"
+          HAS=$(node -e "console.log(JSON.parse(require('fs').readFileSync('jobs.json','utf8')).length > 0)")
+          echo "has_jobs=$HAS" >> "$GITHUB_OUTPUT"
+
+  patch:
+    needs: plan
+    if: needs.plan.outputs.has_jobs == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3
+      - name: Patch ${{ matrix.job.city }}/${{ matrix.job.style }} (${{ matrix.job.count }} AI tiles)
+        run: node scripts/patch_ai_pmtiles.mjs --city "${{ matrix.job.city }}" --style "${{ matrix.job.style }}"

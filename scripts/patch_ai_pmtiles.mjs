@@ -44,6 +44,13 @@ function makeS3() {
   });
 }
 
+async function streamToBuffer(body) {
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  const chunks = [];
+  for await (const chunk of body) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
 class R2RangeSource {
   constructor(s3, key) { this.s3 = s3; this.key = key; }
   getKey() { return this.key; }
@@ -51,7 +58,7 @@ class R2RangeSource {
     const res = await this.s3.send(new GetObjectCommand({
       Bucket: BUCKET, Key: this.key, Range: `bytes=${offset}-${offset + length - 1}`,
     }));
-    const bytes = await res.Body.transformToByteArray();
+    const bytes = await streamToBuffer(res.Body);
     return { data: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
   }
 }
@@ -163,7 +170,7 @@ const tile2lat = (y, z) => (180 / Math.PI) * Math.atan(0.5 * (Math.exp(Math.PI -
 async function loadImageBuf(s3, item) {
   if (item.r2Key) {
     const obj = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: item.r2Key }));
-    return Buffer.from(await obj.Body.transformToByteArray());
+    return streamToBuffer(obj.Body);
   }
   const res = await fetch(item.ghUrl);
   if (!res.ok) throw new Error(`Failed downloading ${item.ghUrl} (HTTP ${res.status})`);
@@ -193,8 +200,12 @@ async function patchCityStyle(s3, city, style) {
       if (le.runLength === 0) continue;
       for (let i = 0; i < le.runLength; i++) {
         const [z, x, y] = tileIdToZxy(le.tileId + i);
-        const res = await pm.getZxy(z, x, y);
-        if (res?.data) tileMap.set(`${z}/${x}/${y}`, { z, x, y, data: Buffer.from(res.data) });
+        try {
+          const res = await pm.getZxy(z, x, y);
+          if (res?.data) tileMap.set(`${z}/${x}/${y}`, { z, x, y, data: Buffer.from(res.data) });
+        } catch (err) {
+          console.warn(`  [SKIP TILE] ${z}/${x}/${y}: ${err?.code || err?.message || err}`);
+        }
       }
     }
   }

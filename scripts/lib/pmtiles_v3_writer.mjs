@@ -3,6 +3,15 @@ import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { FileSource, PMTiles, zxyToTileId } from "pmtiles";
 
+const HEADER_SIZE = 127;
+// PMTiles readers (pmtiles-js, pmtiles go, maplibre) load the first 16 KiB of the
+// archive in one request and slice the ROOT directory out of that buffer. A root
+// directory larger than 16384 - 127 bytes is therefore silently truncated, which
+// surfaces as `Z_BUF_ERROR / unexpected end of file` from the gzip stage. Anything
+// past that must live in leaf directories.
+const ROOT_READ_BUDGET = 16384 - HEADER_SIZE;
+const LEAF_ENTRY_CHUNK = 1024;
+
 function writeVarint(buf, n) {
   let v = n;
   while (v >= 0x80) {
@@ -41,6 +50,36 @@ function writeUint64LE(view, offset, val) {
   view.setUint32(offset + 4, high, true);
 }
 
+/**
+ * Builds the (root, leaves) directory pair. A single flat root is used while it
+ * still fits the 16 KiB header read; larger archives are split into leaf
+ * directories addressed by runLength:0 root entries (PMTiles v3 spec).
+ */
+function buildDirectories(entries) {
+  const flat = gzipSync(serializeDirectory(entries));
+  if (flat.length <= ROOT_READ_BUDGET) {
+    return { rootGz: flat, leafGzs: [] };
+  }
+
+  for (let chunk = LEAF_ENTRY_CHUNK; chunk >= 1; chunk = Math.floor(chunk / 2)) {
+    const leafGzs = [];
+    const rootEntries = [];
+    let offset = 0;
+    for (let i = 0; i < entries.length; i += chunk) {
+      const slice = entries.slice(i, i + chunk);
+      const gz = gzipSync(serializeDirectory(slice));
+      rootEntries.push({ tileId: slice[0].tileId, runLength: 0, offset, length: gz.length });
+      offset += gz.length;
+      leafGzs.push(gz);
+    }
+    const rootGz = gzipSync(serializeDirectory(rootEntries));
+    if (rootGz.length <= ROOT_READ_BUDGET || chunk === 1) {
+      return { rootGz, leafGzs };
+    }
+  }
+  throw new Error("unreachable: unable to fit root directory in 16 KiB");
+}
+
 export function writePmtilesV3(outputPath, tileRecords, opts) {
   const entries = tileRecords
     .map((t) => ({
@@ -59,12 +98,14 @@ export function writePmtilesV3(outputPath, tileRecords, opts) {
   }
 
   const metaGz = gzipSync(Buffer.from(JSON.stringify(opts.metadata || {}), "utf8"));
-  const rootDirGz = gzipSync(serializeDirectory(entries));
+  const { rootGz, leafGzs } = buildDirectories(entries);
+  const leafLen = leafGzs.reduce((n, b) => n + b.length, 0);
 
-  const HEADER_SIZE = 127;
   const rootDirectoryOffset = HEADER_SIZE;
-  const rootDirectoryLength = rootDirGz.length;
-  const jsonMetadataOffset = rootDirectoryOffset + rootDirectoryLength;
+  const rootDirectoryLength = rootGz.length;
+  const leafDirectoryOffset = rootDirectoryOffset + rootDirectoryLength;
+  const leafDirectoryLength = leafLen;
+  const jsonMetadataOffset = leafDirectoryOffset + leafDirectoryLength;
   const jsonMetadataLength = metaGz.length;
   const tileDataOffset = jsonMetadataOffset + jsonMetadataLength;
   const tileDataLength = dataOffset;
@@ -78,8 +119,8 @@ export function writePmtilesV3(outputPath, tileRecords, opts) {
   writeUint64LE(view, 16, rootDirectoryLength);
   writeUint64LE(view, 24, jsonMetadataOffset);
   writeUint64LE(view, 32, jsonMetadataLength);
-  writeUint64LE(view, 40, 0);
-  writeUint64LE(view, 48, 0);
+  writeUint64LE(view, 40, leafDirectoryLength ? leafDirectoryOffset : 0);
+  writeUint64LE(view, 48, leafDirectoryLength);
   writeUint64LE(view, 56, tileDataOffset);
   writeUint64LE(view, 64, tileDataLength);
   writeUint64LE(view, 72, entries.length);
@@ -104,18 +145,24 @@ export function writePmtilesV3(outputPath, tileRecords, opts) {
   const fd = fs.openSync(outputPath, "w");
   try {
     fs.writeSync(fd, bytes);
-    fs.writeSync(fd, rootDirGz);
+    fs.writeSync(fd, rootGz);
+    for (const leaf of leafGzs) fs.writeSync(fd, leaf);
     fs.writeSync(fd, metaGz);
     for (const e of entries) fs.writeSync(fd, e.data);
   } finally {
     fs.closeSync(fd);
   }
+  return { numTiles: entries.length, numLeaves: leafGzs.length, rootBytes: rootGz.length };
 }
 
 export async function verifyPmtilesV3(filePath, sampleZxys) {
   const buf = fs.readFileSync(filePath);
   const pm = new PMTiles(new FileSource(new Blob([buf])));
   const h = await pm.getHeader();
+  const rootBytes = h.rootDirectoryOffset + h.rootDirectoryLength;
+  if (rootBytes > 16384) {
+    throw new Error(`Root directory ends at byte ${rootBytes} (> 16384); readers would truncate it`);
+  }
   const samples = Array.isArray(sampleZxys) ? sampleZxys : [sampleZxys];
   for (const s of samples) {
     const sample = await pm.getZxy(s.z, s.x, s.y);

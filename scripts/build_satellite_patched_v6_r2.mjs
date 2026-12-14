@@ -28,8 +28,8 @@ import {
 import { writePmtilesV3, verifyPmtilesV3 } from "./lib/pmtiles_v3_writer.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
-const GENERIC_WATER_RGB = [43, 122, 140];
-const GENERIC_MUDFLAT_RGB = [138, 115, 86];
+const GENERIC_WATER_RGB = [22, 74, 122];
+const GENERIC_MUDFLAT_RGB = [22, 74, 122];
 const GENERIC_FOREST_RGB = [45, 138, 62];
 const RED_BORDER_RGB = [229, 37, 33];
 const FOREST_KINDS = new Set(["wood", "forest", "woodland", "forest_reserve", "protected_forest", "scrub", "heath", "nature_reserve", "national_park"]);
@@ -257,7 +257,7 @@ async function extractInlandAndForest(mvtBuf, crop, w, h, satMask) {
     } else pos = skipField(mvtBuf, pos, wt);
   }
 
-  const { extent, largeWaterPaths, bridges } = decodeWaterAndBridgesFromMvt(mvtBuf);
+  const { extent, oceanPaths, largeWaterPaths, bridges } = decodeWaterAndBridgesFromMvt(mvtBuf);
   const vbSize = crop ? extent / crop.div : extent;
   const vbX = crop ? crop.qx * vbSize : 0;
   const vbY = crop ? crop.qy * vbSize : 0;
@@ -273,7 +273,8 @@ async function extractInlandAndForest(mvtBuf, crop, w, h, satMask) {
   const rVbY = crop ? crop.qy * rVbSize : 0;
   const rPxToMvt = rVbSize / w;
 
-  const [lakeRaw, riverRaw, bridgeRaw, forestRaw, buildingRaw, roadRaw] = await Promise.all([
+  const [oceanRaw, lakeRaw, riverRaw, bridgeRaw, forestRaw, buildingRaw, roadRaw] = await Promise.all([
+    rasterizeSvgMask((oceanPaths || []).map((d) => `<path fill="#ffffff" fill-rule="evenodd" d="${d}"/>`), vbX, vbY, vbSize, w, h),
     rasterizeSvgMask((largeWaterPaths || []).map((d) => `<path fill="#ffffff" fill-rule="evenodd" d="${d}"/>`), vbX, vbY, vbSize, w, h),
     rasterizeSvgMask(riverPaths.map((d) => `<path fill="#ffffff" fill-rule="evenodd" d="${d}"/>`), vbX, vbY, vbSize, w, h),
     rasterizeSvgMask((bridges || []).map((b) => `<path fill="none" stroke="#ffffff" stroke-width="${(b.width * pxToMvt).toFixed(2)}" stroke-linecap="round" stroke-linejoin="round" d="${b.d}"/>`), vbX, vbY, vbSize, w, h),
@@ -296,7 +297,7 @@ async function extractInlandAndForest(mvtBuf, crop, w, h, satMask) {
       for (let i = 0; i < n; i++) if (riverRaw[i] >= 128 && (!bridgeRaw || bridgeRaw[i] < 128)) inlandMask[i] = 1;
     }
   }
-  return { inlandMask, forestRaw, buildingRaw, roadRaw };
+  return { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw };
 }
 
 async function encodeTile(buf, w, h, tileType) {
@@ -373,7 +374,7 @@ async function processCity(s3, slug) {
       }
 
       const ocean = z === 14 ? await buildZ14WaterMask(vecPm, x, y, w, true, satMask).catch(() => null) : null;
-      const { inlandMask, forestRaw, buildingRaw, roadRaw } = await extractInlandAndForest(vecTile.buf, vecTile.crop, w, ht, satMask);
+      const { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw } = await extractInlandAndForest(vecTile.buf, vecTile.crop, w, ht, satMask);
 
       const n = w * ht;
       const waterBin = new Uint8Array(n);
@@ -383,11 +384,12 @@ async function processCity(s3, slug) {
       let waterPx = 0, mudPx = 0, forestPx = 0;
       for (let i = 0; i < n; i++) {
         const isOcean = ocean && ocean.mask[i] >= 128;
+        const inOsmOcean = oceanRaw && oceanRaw[i] >= 128;
         const isBuiltOrRoad = (buildingRaw && buildingRaw[i] >= 128) || (roadRaw && roadRaw[i] >= 128);
         if (isOcean || inlandMask[i]) {
           waterBin[i] = 1; waterPx++;
           if (isOcean && rawSatMask[i] >= 128 && rawSatMask[i] < 224) { mudflatBin[i] = 1; mudPx++; }
-        } else if (!isBuiltOrRoad && ((forestRaw && forestRaw[i] >= 128) || rawSatForestMask[i] >= 128)) {
+        } else if (!isBuiltOrRoad && !inOsmOcean && ((forestRaw && forestRaw[i] >= 128) || rawSatForestMask[i] >= 128)) {
           forestBin[i] = 1;
           forestLayerOut[i] = 255;
           forestPx++;

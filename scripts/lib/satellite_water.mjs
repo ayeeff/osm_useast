@@ -93,7 +93,11 @@ export function isSatelliteWater(r, g, b, l, sd) {
 export function isShallowMudflatWater(r, g, b, l, sd) {
   if (sd > 12) return false;
   if (l < 45 || l >= 135) return false;
-  return r >= b + 4 && g >= b + 4 && (r - b) <= 75 && Math.abs(r - g) <= 28;
+  if (r >= b + 4 && g >= b + 4 && (r - b) <= 75 && Math.abs(r - g) <= 28) return true;
+  // Ultra-smooth murky olive-green shallow bay water (e.g. Deep Bay estuary),
+  // intersected downstream with OSM kind=ocean so dry land never qualifies.
+  if (sd <= 8 && g >= r + 15 && g >= b + 20 && (g - r) <= 55 && (g - b) <= 60 && Math.abs(r - b) <= 25) return true;
+  return false;
 }
 
 /**

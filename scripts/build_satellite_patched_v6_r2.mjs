@@ -138,7 +138,36 @@ function computeSobelEdges(rgb, w, h) {
   return edge;
 }
 
+function fillWaterSpeckHoles(waterBin, w, h, excludeMask = null, maxHoleFrac = 0.015) {
+  const n = w * h;
+  const maxHolePx = Math.max(16, Math.round(n * maxHoleFrac));
+  const visited = new Uint8Array(n);
+  const q = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    if (waterBin[i] || visited[i]) continue;
+    let head = 0, tail = 0;
+    q[tail++] = i;
+    visited[i] = 1;
+    let touchesBorder = false;
+    let touchesExclude = false;
+    while (head < tail) {
+      const cur = q[head++];
+      const x = cur % w, y = (cur - x) / w;
+      if (x === 0 || y === 0 || x === w - 1 || y === h - 1) touchesBorder = true;
+      if (excludeMask && excludeMask[cur]) touchesExclude = true;
+      if (x > 0 && !waterBin[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = 1; q[tail++] = cur - 1; }
+      if (x < w - 1 && !waterBin[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = 1; q[tail++] = cur + 1; }
+      if (y > 0 && !waterBin[cur - w] && !visited[cur - w]) { visited[cur - w] = 1; q[tail++] = cur - w; }
+      if (y < h - 1 && !waterBin[cur + w] && !visited[cur + w]) { visited[cur + w] = 1; q[tail++] = cur + w; }
+    }
+    if (!touchesBorder && !touchesExclude && tail <= maxHolePx) {
+      for (let k = 0; k < tail; k++) waterBin[q[k]] = 1;
+    }
+  }
+}
+
 function sampleBlueRippledWater(gx, gy, shoreAlpha) {
+  // Smooth low-frequency depth gradient (no repeating dotted stipples that trigger pool/dock framing)
   const depth = Math.min(1, Math.max(0, (shoreAlpha - 0.45) / 0.55));
   let r, g, b;
   if (depth < 0.5) {
@@ -152,21 +181,8 @@ function sampleBlueRippledWater(gx, gy, shoreAlpha) {
     g = RIPPLE_WATER_PAL.mid[1] * (1 - t) + RIPPLE_WATER_PAL.deep[1] * t;
     b = RIPPLE_WATER_PAL.mid[2] * (1 - t) + RIPPLE_WATER_PAL.deep[2] * t;
   }
-  const w1 = Math.sin(gx * 0.032 + gy * 0.14 + Math.sin(gy * 0.028) * 1.6);
-  const w2 = Math.sin(gx * 0.019 - gy * 0.095 + 1.7);
-  const wave = (w1 + w2) * 0.5;
-  if (wave > 0.72) {
-    const wt = (wave - 0.72) / 0.28;
-    r = r * (1 - wt * 0.42) + RIPPLE_WATER_PAL.ripple[0] * (wt * 0.42);
-    g = g * (1 - wt * 0.42) + RIPPLE_WATER_PAL.ripple[1] * (wt * 0.42);
-    b = b * (1 - wt * 0.42) + RIPPLE_WATER_PAL.ripple[2] * (wt * 0.42);
-  } else if (wave < -0.62) {
-    const dt = (-0.62 - wave) / 0.38;
-    r *= 1 - dt * 0.09;
-    g *= 1 - dt * 0.09;
-    b *= 1 - dt * 0.09;
-  }
-  return [r, g, b];
+  const swell = (Math.sin(gx * 0.008 + gy * 0.014) + Math.cos(gx * 0.005 - gy * 0.011)) * 1.6;
+  return [r + swell, g + swell, b + swell];
 }
 
 const args = process.argv.slice(2);
@@ -536,6 +552,7 @@ async function processCity(s3, slug) {
           forestPx++;
         }
       }
+      if (waterPx > 0) fillWaterSpeckHoles(waterBin, w, ht, roadBridgeMask);
       forestMaskRecords.push({ z, x, y, data: await sharp(Buffer.from(forestLayerOut), { raw: { width: w, height: ht, channels: 1 } }).png().toBuffer() });
       if (waterPx === 0 && forestPx === 0) return;
 
@@ -547,8 +564,17 @@ async function processCity(s3, slug) {
       const urbanEdges = computeSobelEdges(cleanUrbanRgb, w, ht);
       const rClose = w >= 512 ? 2 : 1;
       const rFeather = w >= 512 ? 3 : 1;
+      const rForestClose = w >= 512 ? 6 : 3;
       const rForestFeather = w >= 512 ? 5 : 2;
       const rSeawall = Math.max(2, Math.round((w * 3) / 512));
+      if (forestPx > 0) {
+        // Morphologically close small dark shadow holes inside forest_mask so they never read as ponds
+        const fClosed = morph1D(morph1D(forestBin, w, ht, rForestClose, true), w, ht, rForestClose, false);
+        for (let i = 0; i < n; i++) {
+          const isBuiltOrRoad = (buildingRaw && buildingRaw[i] >= 128) || roadBin[i] === 1;
+          if (fClosed[i] && !waterBin[i] && !isBuiltOrRoad) forestBin[i] = 1;
+        }
+      }
       const wAlpha = waterPx > 0 ? boxBlurAlpha(morph1D(morph1D(morph1D(waterBin, w, ht, rClose, true), w, ht, rClose, false), w, ht, rClose, false), w, ht, rFeather) : null;
       const shoreAlpha = waterPx > 0 ? boxBlurAlpha(waterBin, w, ht, Math.max(3, Math.round(w / 42))) : null;
       const fAlpha = forestPx > 0 ? boxBlurAlpha(forestBin, w, ht, rForestFeather) : null;
@@ -573,18 +599,15 @@ async function processCity(s3, slug) {
         const fA = fAlpha ? fAlpha[i] : 0;
         const isRoad = roadBin[i] === 1;
         if (wA > 0.005 && !isRoad) {
-          const k = 0.90 * wA;
+          // Overwrite 100% of water mask with smooth procedural water (zero raw boat/debris speck bleed-through)
+          const k = wA;
           const px = i % w, py = (i - px) / w;
           const gx = (x * w + px) * (1024 / w);
           const gy = (y * ht + py) * (1024 / ht);
           const [tR, tG, tB] = sampleBlueRippledWater(gx, gy, shoreAlpha ? shoreAlpha[i] : 1);
-          const smL = (0.299 * smoothRgb[p] + 0.587 * smoothRgb[p + 1] + 0.114 * smoothRgb[p + 2]) / 255;
-          const pxL = (0.299 * rgb[p] + 0.587 * rgb[p + 1] + 0.114 * rgb[p + 2]) / 255;
-          const relief = Math.max(-0.18, Math.min(0.18, (pxL - smL) * 0.9));
-          const wSc = 1 + relief;
-          out[p] = clampByte(cleanUrbanRgb[p] * (1 - k) + tR * wSc * k);
-          out[p + 1] = clampByte(cleanUrbanRgb[p + 1] * (1 - k) + tG * wSc * k);
-          out[p + 2] = clampByte(cleanUrbanRgb[p + 2] * (1 - k) + tB * wSc * k);
+          out[p] = clampByte(cleanUrbanRgb[p] * (1 - k) + tR * k);
+          out[p + 1] = clampByte(cleanUrbanRgb[p + 1] * (1 - k) + tG * k);
+          out[p + 2] = clampByte(cleanUrbanRgb[p + 2] * (1 - k) + tB * k);
         } else if (fA > 0.005 && !isRoad) {
           const k = 0.72 * fA;
           const smL = (0.299 * smoothRgb[p] + 0.587 * smoothRgb[p + 1] + 0.114 * smoothRgb[p + 2]) / 255;
@@ -595,12 +618,24 @@ async function processCity(s3, slug) {
           out[p + 1] = clampByte(cleanUrbanRgb[p + 1] * (1 - k) + forestTex[p + 1] * sc * k);
           out[p + 2] = clampByte(cleanUrbanRgb[p + 2] * (1 - k) + forestTex[p + 2] * sc * k);
         } else {
-          // Boost light-grey road/roof luminance (L > 110) so highways & urban blocks pop
+          // Lift dark urban/ravine shadows & shift warm so Flux never mistakes dark pockets for ponds
+          const maxC = Math.max(out[p], out[p + 1], out[p + 2]);
           const lum = 0.299 * out[p] + 0.587 * out[p + 1] + 0.114 * out[p + 2];
-          if (lum > 110) {
+          if (!isRoad && maxC < 90) {
+            // Shift dark non-road shadow pockets toward warm earthy olive-brown (#555F41)
+            const dk = 0.42;
+            out[p] = clampByte(out[p] * (1 - dk) + 85 * dk);
+            out[p + 1] = clampByte(out[p + 1] * (1 - dk) + 95 * dk);
+            out[p + 2] = clampByte(out[p + 2] * (1 - dk) + 65 * dk);
+          } else if (lum > 110) {
             out[p] = clampByte(out[p] * 1.08);
             out[p + 1] = clampByte(out[p + 1] * 1.08);
             out[p + 2] = clampByte(out[p + 2] * 1.08);
+          }
+          // Subtle warm tint on urban blocks (+8 R, -5 B) to suppress blue-pool confusion
+          if (!isRoad && !seawallHalo[i]) {
+            out[p] = clampByte(out[p] + 8);
+            out[p + 2] = clampByte(out[p + 2] - 5);
           }
           // Subtle dark structural edge overlay on urban roof/road lines (never on seawall halo)
           if (!seawallHalo[i] && urbanEdges[i] > 55) {

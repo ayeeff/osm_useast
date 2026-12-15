@@ -394,7 +394,9 @@ async function extractInlandAndForest(mvtBuf, crop, w, h, satMask) {
           let f; try { f = parseFeature(mvtBuf, s, e, layer.keys, layer.values); } catch { continue; }
           if (f.geomType !== 2 || f.geomStart < 0) continue;
           const rk = String(f.props.kind || "").toLowerCase();
-          if (rk === "path" || rk === "aerialway") continue;
+          const rkd = String(f.props.kind_detail || f.props["pmap:kind_detail"] || "").toLowerCase();
+          const isTunnel = f.props.is_tunnel === true || String(f.props.tunnel || "").toLowerCase() === "yes" || rkd === "tunnel";
+          if (rk === "path" || rk === "aerialway" || rk === "ferry" || rkd === "ferry" || isTunnel) continue;
           const d = decodeGeometryPath(mvtBuf, f.geomStart, f.geomEnd, false);
           if (!d) continue;
           const width =
@@ -448,7 +450,7 @@ async function extractInlandAndForest(mvtBuf, crop, w, h, satMask) {
       for (let i = 0; i < n; i++) if (riverRaw[i] >= 128 && (!bridgeRaw || bridgeRaw[i] < 128)) inlandMask[i] = 1;
     }
   }
-  return { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw };
+  return { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw, bridgeRaw };
 }
 
 async function encodeTile(buf, w, h, tileType) {
@@ -525,14 +527,20 @@ async function processCity(s3, slug) {
       }
 
       const ocean = z === 14 ? await buildZ14WaterMask(vecPm, x, y, w, true, satMask).catch(() => null) : null;
-      const { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw } = await extractInlandAndForest(vecTile.buf, vecTile.crop, w, ht, satMask);
+      const { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw, bridgeRaw } = await extractInlandAndForest(vecTile.buf, vecTile.crop, w, ht, satMask);
 
       const n = w * ht;
       const roadBin = new Uint8Array(n);
+      const bridgeBin = new Uint8Array(n);
       if (roadRaw) {
         for (let i = 0; i < n; i++) if (roadRaw[i] >= 128) roadBin[i] = 1;
       }
-      const roadBridgeMask = roadRaw ? morph1D(roadBin, w, ht, Math.max(1, Math.round(w / 256)), true) : null;
+      if (bridgeRaw) {
+        for (let i = 0; i < n; i++) if (bridgeRaw[i] >= 128) bridgeBin[i] = 1;
+      }
+      // Cut out ONLY real above-water bridges (is_bridge) from water, never
+      // undersea tunnels or ferry routes or arbitrary surface road dilations.
+      const roadBridgeMask = bridgeRaw ? morph1D(bridgeBin, w, ht, Math.max(1, Math.round(w / 256)), true) : null;
       const waterBin = new Uint8Array(n);
       const mudflatBin = new Uint8Array(n);
       const forestBin = new Uint8Array(n);

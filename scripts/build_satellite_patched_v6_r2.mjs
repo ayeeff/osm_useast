@@ -564,10 +564,10 @@ async function processCity(s3, slug) {
       forestMaskRecords.push({ z, x, y, data: await sharp(Buffer.from(forestLayerOut), { raw: { width: w, height: ht, channels: 1 } }).png().toBuffer() });
       if (waterPx === 0 && forestPx === 0) return;
 
-      const claheSize = w >= 512 ? 32 : 16;
+      const claheSize = 16;
       const [{ data: smoothRgb }, { data: cleanUrbanRgb }] = await Promise.all([
         sharp(rgb, { raw: { width: w, height: ht, channels: 3 } }).blur(w >= 512 ? 8 : 4).raw().toBuffer({ resolveWithObject: true }),
-        sharp(rgb, { raw: { width: w, height: ht, channels: 3 } }).median(3).clahe({ width: claheSize, height: claheSize, maxSlope: 3 }).raw().toBuffer({ resolveWithObject: true }),
+        sharp(rgb, { raw: { width: w, height: ht, channels: 3 } }).median(3).clahe({ width: claheSize, height: claheSize, maxSlope: 3 }).sharpen({ sigma: 1.0, m1: 1.2, m2: 2.0 }).raw().toBuffer({ resolveWithObject: true }),
       ]);
       const urbanEdges = computeSobelEdges(cleanUrbanRgb, w, ht);
       const rClose = w >= 512 ? 2 : 1;
@@ -598,7 +598,7 @@ async function processCity(s3, slug) {
           if (wHalo[i] && !waterBin[i]) seawallHalo[i] = 1;
         }
       }
-      const roadEdgeBin = roadRaw ? morph1D(roadBin, w, ht, 1, true) : null;
+      const ROOF_SPECK_PAL = [[168, 128, 102], [152, 98, 82], [132, 138, 148], [176, 146, 118]];
 
       const out = Buffer.from(cleanUrbanRgb);
       for (let i = 0; i < n; i++) {
@@ -652,17 +652,23 @@ async function processCity(s3, slug) {
             out[p + 1] = clampByte(out[p + 1] * (1 - ek) + 42 * ek);
             out[p + 2] = clampByte(out[p + 2] * (1 - ek) + 42 * ek);
           }
-          // Crisp asphalt (#4A4A4A) + light-grey edge (#D0D0D0) on OSM roads/highways/bridges
+          // Subtle crisp asphalt (#4A4A4A) on OSM roads/highways/bridges (no pale white plaza-fence outlines)
           if (isRoad) {
-            const rk = 0.58;
+            const rk = 0.42;
             out[p] = clampByte(out[p] * (1 - rk) + 74 * rk);
             out[p + 1] = clampByte(out[p + 1] * (1 - rk) + 74 * rk);
             out[p + 2] = clampByte(out[p + 2] * (1 - rk) + 74 * rk);
-          } else if (roadEdgeBin && roadEdgeBin[i] && !waterBin[i]) {
-            const ek = 0.45;
-            out[p] = clampByte(out[p] * (1 - ek) + 208 * ek);
-            out[p + 1] = clampByte(out[p + 1] * (1 - ek) + 208 * ek);
-            out[p + 2] = clampByte(out[p + 2] * (1 - ek) + 208 * ek);
+          } else if (buildingRaw && buildingRaw[i] >= 128) {
+            // Subtle deterministic 2x2 warm/terracotta/slate roof highlights on OSM building footprints
+            const bx = (i % w) >> 1, by = ((i - (i % w)) / w) >> 1;
+            const h2 = ((bx * 374761393 + by * 668265263) ^ (x * 1442695041)) >>> 0;
+            if ((h2 & 3) === 0) {
+              const rc = ROOF_SPECK_PAL[(h2 >>> 2) & 3];
+              const bk = 0.34;
+              out[p] = clampByte(out[p] * (1 - bk) + rc[0] * bk);
+              out[p + 1] = clampByte(out[p + 1] * (1 - bk) + rc[1] * bk);
+              out[p + 2] = clampByte(out[p + 2] * (1 - bk) + rc[2] * bk);
+            }
           }
         }
         if (seawallBin[i] && !isRoad) {

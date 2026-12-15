@@ -66,14 +66,13 @@ function buildForestCanopyTexture(w, h, seed) {
   }
   const rng = mulberry32(seed);
   const scale = w / 512;
-  const rMin = Math.max(2, Math.round(3.5 * scale));
-  const rMax = Math.max(4, Math.round(8.5 * scale));
-  const count = Math.round((w * h) / Math.max(18, 45 * scale * scale));
-  for (let k = 0; k < count; k++) {
-    const cx = Math.floor(rng() * w);
-    const cy = Math.floor(rng() * h);
-    const r = rMin + Math.floor(rng() * (rMax - rMin + 1));
-    const shade = FOREST_CANOPY_PAL[Math.floor(rng() * FOREST_CANOPY_PAL.length)];
+  const rMin = Math.max(2, Math.round(3.0 * scale));
+  const rMax = Math.max(4, Math.round(6.5 * scale));
+  const shOff = Math.max(1, Math.round(2 * scale));
+  const SHADOW_RGB = [27, 59, 30]; // #1B3B1E subtle broadleaf rosette shadow
+  // Stamp clustered cauliflower/broccoli broadleaf rosettes (3-5 overlapping lobes)
+  const clusterCount = Math.round((w * h) / Math.max(45, 130 * scale * scale));
+  const stampCircle = (cx, cy, r, col, alpha = 1) => {
     const r2 = r * r;
     const y0 = Math.max(0, cy - r), y1 = Math.min(h - 1, cy + r);
     const x0 = Math.max(0, cx - r), x1 = Math.min(w - 1, cx + r);
@@ -83,11 +82,37 @@ function buildForestCanopyTexture(w, h, seed) {
         const dx = xx - cx;
         if (dx * dx + dy * dy <= r2) {
           const p = (yy * w + xx) * 3;
-          tex[p] = shade[0];
-          tex[p + 1] = shade[1];
-          tex[p + 2] = shade[2];
+          if (alpha >= 0.99) {
+            tex[p] = col[0]; tex[p + 1] = col[1]; tex[p + 2] = col[2];
+          } else {
+            tex[p] = clampByte(tex[p] * (1 - alpha) + col[0] * alpha);
+            tex[p + 1] = clampByte(tex[p + 1] * (1 - alpha) + col[1] * alpha);
+            tex[p + 2] = clampByte(tex[p + 2] * (1 - alpha) + col[2] * alpha);
+          }
         }
       }
+    }
+  };
+  for (let k = 0; k < clusterCount; k++) {
+    const bx = Math.floor(rng() * w);
+    const by = Math.floor(rng() * h);
+    const lobes = 3 + Math.floor(rng() * 3); // 3-5 overlapping lobes
+    const baseR = rMin + Math.floor(rng() * (rMax - rMin + 1));
+    const offsets = [];
+    for (let l = 0; l < lobes; l++) {
+      const ang = (Math.PI * 2 * l) / lobes + (rng() - 0.5) * 0.7;
+      const dist = l === 0 ? 0 : Math.round(baseR * (0.45 + rng() * 0.45));
+      const lx = bx + Math.round(Math.cos(ang) * dist);
+      const ly = by + Math.round(Math.sin(ang) * dist);
+      const lr = Math.max(2, Math.round(baseR * (0.72 + rng() * 0.35)));
+      offsets.push([lx, ly, lr]);
+    }
+    // Pass 1: subtle bottom-right drop shadow so cluster reads as flat overhead canopy
+    for (const [lx, ly, lr] of offsets) stampCircle(lx + shOff, ly + shOff, lr, SHADOW_RGB, 0.38);
+    // Pass 2: overlapping multi-tone broadleaf canopy lobes
+    for (const [lx, ly, lr] of offsets) {
+      const shade = FOREST_CANOPY_PAL[Math.floor(rng() * FOREST_CANOPY_PAL.length)];
+      stampCircle(lx, ly, lr, shade, 1);
     }
   }
   return tex;
@@ -487,6 +512,11 @@ async function processCity(s3, slug) {
       const { inlandMask, oceanRaw, forestRaw, buildingRaw, roadRaw } = await extractInlandAndForest(vecTile.buf, vecTile.crop, w, ht, satMask);
 
       const n = w * ht;
+      const roadBin = new Uint8Array(n);
+      if (roadRaw) {
+        for (let i = 0; i < n; i++) if (roadRaw[i] >= 128) roadBin[i] = 1;
+      }
+      const roadBridgeMask = roadRaw ? morph1D(roadBin, w, ht, Math.max(1, Math.round(w / 256)), true) : null;
       const waterBin = new Uint8Array(n);
       const mudflatBin = new Uint8Array(n);
       const forestBin = new Uint8Array(n);
@@ -495,8 +525,9 @@ async function processCity(s3, slug) {
       for (let i = 0; i < n; i++) {
         const isOcean = ocean && ocean.mask[i] >= 128;
         const inOsmOcean = oceanRaw && oceanRaw[i] >= 128;
-        const isBuiltOrRoad = (buildingRaw && buildingRaw[i] >= 128) || (roadRaw && roadRaw[i] >= 128);
-        if (isOcean || inlandMask[i]) {
+        const isRoad = roadBin[i] === 1;
+        const isBuiltOrRoad = (buildingRaw && buildingRaw[i] >= 128) || isRoad;
+        if ((isOcean || inlandMask[i]) && !(roadBridgeMask && roadBridgeMask[i])) {
           waterBin[i] = 1; waterPx++;
           if (isOcean && rawSatMask[i] >= 128 && rawSatMask[i] < 224) { mudflatBin[i] = 1; mudPx++; }
         } else if (!isBuiltOrRoad && !inOsmOcean && ((forestRaw && forestRaw[i] >= 128) || rawSatForestMask[i] >= 128)) {
@@ -508,9 +539,10 @@ async function processCity(s3, slug) {
       forestMaskRecords.push({ z, x, y, data: await sharp(Buffer.from(forestLayerOut), { raw: { width: w, height: ht, channels: 1 } }).png().toBuffer() });
       if (waterPx === 0 && forestPx === 0) return;
 
+      const claheSize = w >= 512 ? 32 : 16;
       const [{ data: smoothRgb }, { data: cleanUrbanRgb }] = await Promise.all([
         sharp(rgb, { raw: { width: w, height: ht, channels: 3 } }).blur(w >= 512 ? 8 : 4).raw().toBuffer({ resolveWithObject: true }),
-        sharp(rgb, { raw: { width: w, height: ht, channels: 3 } }).median(3).raw().toBuffer({ resolveWithObject: true }),
+        sharp(rgb, { raw: { width: w, height: ht, channels: 3 } }).median(3).clahe({ width: claheSize, height: claheSize, maxSlope: 3 }).raw().toBuffer({ resolveWithObject: true }),
       ]);
       const urbanEdges = computeSobelEdges(cleanUrbanRgb, w, ht);
       const rClose = w >= 512 ? 2 : 1;
@@ -522,20 +554,25 @@ async function processCity(s3, slug) {
       const fAlpha = forestPx > 0 ? boxBlurAlpha(forestBin, w, ht, rForestFeather) : null;
       const forestTex = forestPx > 0 ? buildForestCanopyTexture(w, ht, (x * 73856093) ^ (y * 19349663) ^ 42) : null;
       const seawallBin = new Uint8Array(n);
+      const seawallHalo = new Uint8Array(n);
       if (waterPx > 0) {
         const wDilated = morph1D(waterBin, w, ht, rSeawall, true);
+        const wHalo = morph1D(waterBin, w, ht, rSeawall + 2, true);
         for (let i = 0; i < n; i++) {
-          const isBuiltOrRoad = (buildingRaw && buildingRaw[i] >= 128) || (roadRaw && roadRaw[i] >= 128);
+          const isBuiltOrRoad = (buildingRaw && buildingRaw[i] >= 128) || (roadBridgeMask && roadBridgeMask[i]);
           if (wDilated[i] && !waterBin[i] && !isBuiltOrRoad) seawallBin[i] = 1;
+          if (wHalo[i] && !waterBin[i]) seawallHalo[i] = 1;
         }
       }
+      const roadEdgeBin = roadRaw ? morph1D(roadBin, w, ht, 1, true) : null;
 
       const out = Buffer.from(cleanUrbanRgb);
       for (let i = 0; i < n; i++) {
         const p = i * 3;
         const wA = wAlpha ? wAlpha[i] : 0;
         const fA = fAlpha ? fAlpha[i] : 0;
-        if (wA > 0.005) {
+        const isRoad = roadBin[i] === 1;
+        if (wA > 0.005 && !isRoad) {
           const k = 0.90 * wA;
           const px = i % w, py = (i - px) / w;
           const gx = (x * w + px) * (1024 / w);
@@ -548,7 +585,7 @@ async function processCity(s3, slug) {
           out[p] = clampByte(cleanUrbanRgb[p] * (1 - k) + tR * wSc * k);
           out[p + 1] = clampByte(cleanUrbanRgb[p + 1] * (1 - k) + tG * wSc * k);
           out[p + 2] = clampByte(cleanUrbanRgb[p + 2] * (1 - k) + tB * wSc * k);
-        } else if (fA > 0.005) {
+        } else if (fA > 0.005 && !isRoad) {
           const k = 0.72 * fA;
           const smL = (0.299 * smoothRgb[p] + 0.587 * smoothRgb[p + 1] + 0.114 * smoothRgb[p + 2]) / 255;
           const pxL = (0.299 * rgb[p] + 0.587 * rgb[p + 1] + 0.114 * rgb[p + 2]) / 255;
@@ -557,18 +594,40 @@ async function processCity(s3, slug) {
           out[p] = clampByte(cleanUrbanRgb[p] * (1 - k) + forestTex[p] * sc * k);
           out[p + 1] = clampByte(cleanUrbanRgb[p + 1] * (1 - k) + forestTex[p + 1] * sc * k);
           out[p + 2] = clampByte(cleanUrbanRgb[p + 2] * (1 - k) + forestTex[p + 2] * sc * k);
-        } else if (urbanEdges[i] > 55) {
-          // Subtle dark structural edge overlay on unmasked urban roof/road lines
-          const ek = Math.min(0.32, ((urbanEdges[i] - 55) / 180) * 0.32);
-          out[p] = clampByte(out[p] * (1 - ek) + 42 * ek);
-          out[p + 1] = clampByte(out[p + 1] * (1 - ek) + 42 * ek);
-          out[p + 2] = clampByte(out[p + 2] * (1 - ek) + 42 * ek);
+        } else {
+          // Boost light-grey road/roof luminance (L > 110) so highways & urban blocks pop
+          const lum = 0.299 * out[p] + 0.587 * out[p + 1] + 0.114 * out[p + 2];
+          if (lum > 110) {
+            out[p] = clampByte(out[p] * 1.08);
+            out[p + 1] = clampByte(out[p + 1] * 1.08);
+            out[p + 2] = clampByte(out[p + 2] * 1.08);
+          }
+          // Subtle dark structural edge overlay on urban roof/road lines (never on seawall halo)
+          if (!seawallHalo[i] && urbanEdges[i] > 55) {
+            const ek = Math.min(0.28, ((urbanEdges[i] - 55) / 180) * 0.28);
+            out[p] = clampByte(out[p] * (1 - ek) + 42 * ek);
+            out[p + 1] = clampByte(out[p + 1] * (1 - ek) + 42 * ek);
+            out[p + 2] = clampByte(out[p + 2] * (1 - ek) + 42 * ek);
+          }
+          // Crisp asphalt (#4A4A4A) + light-grey edge (#D0D0D0) on OSM roads/highways/bridges
+          if (isRoad) {
+            const rk = 0.58;
+            out[p] = clampByte(out[p] * (1 - rk) + 74 * rk);
+            out[p + 1] = clampByte(out[p + 1] * (1 - rk) + 74 * rk);
+            out[p + 2] = clampByte(out[p + 2] * (1 - rk) + 74 * rk);
+          } else if (roadEdgeBin && roadEdgeBin[i] && !waterBin[i]) {
+            const ek = 0.45;
+            out[p] = clampByte(out[p] * (1 - ek) + 208 * ek);
+            out[p + 1] = clampByte(out[p + 1] * (1 - ek) + 208 * ek);
+            out[p + 2] = clampByte(out[p + 2] * (1 - ek) + 208 * ek);
+          }
         }
-        if (seawallBin[i]) {
-          const sk = 0.85;
-          out[p] = clampByte(out[p] * (1 - sk) + SEAWALL_RGB[0] * sk);
-          out[p + 1] = clampByte(out[p + 1] * (1 - sk) + SEAWALL_RGB[1] * sk);
-          out[p + 2] = clampByte(out[p + 2] * (1 - sk) + SEAWALL_RGB[2] * sk);
+        if (seawallBin[i] && !isRoad) {
+          // Clean concrete seawall strip with zero dark outline artifact
+          const sk = 0.88;
+          out[p] = clampByte(cleanUrbanRgb[p] * (1 - sk) + SEAWALL_RGB[0] * sk);
+          out[p + 1] = clampByte(cleanUrbanRgb[p + 1] * (1 - sk) + SEAWALL_RGB[1] * sk);
+          out[p + 2] = clampByte(cleanUrbanRgb[p + 2] * (1 - sk) + SEAWALL_RGB[2] * sk);
         }
       }
       tileMap.set(`${z}/${x}/${y}`, { z, x, y, data: await encodeTile(out, w, ht, h.tileType) });

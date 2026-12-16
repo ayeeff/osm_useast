@@ -3,3 +3,5 @@ artifact/
 *.log
 node_modules/
 scripts/isometric-render/dist/
+scratch-test*/
+jobs.json

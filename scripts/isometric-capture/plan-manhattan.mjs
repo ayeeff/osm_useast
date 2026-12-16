@@ -20,8 +20,13 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const POLYGON = path.join(HERE, "manhattan-island.json");
-const OUT = path.join(HERE, "manhattan-base-tiles-plan.json");
 
+const argv = process.argv.slice(2);
+const arg = (n, d) => {
+  const i = argv.indexOf("--" + n);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : d;
+};
+const OUT = path.resolve(arg("out", path.join(HERE, "manhattan-base-tiles-plan.json")));
 const poly = JSON.parse(fs.readFileSync(POLYGON, "utf8"));
 const rings = poly.rings;
 

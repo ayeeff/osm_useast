@@ -29,11 +29,15 @@ const arg = (n, d) => {
 };
 const RENDERER_DIR = path.resolve(arg("renderer-dir", path.join(REPO_ROOT, "scripts", "isometric-render")));
 const PLAN_PATH = path.resolve(arg("plan", path.join(HERE, "manhattan-base-tiles-plan.json")));
-const SHARD = parseInt(arg("shard", "0"), 10);
-const SHARDS = parseInt(arg("shards", "1"), 10);
+const SHARD = parseInt(arg("shard", process.env.SHARD ?? "0"), 10);
+const SHARDS = parseInt(arg("shards", process.env.SHARD_COUNT ?? "1"), 10);
+if (!Number.isFinite(SHARD) || !Number.isFinite(SHARDS) || SHARDS < 1) {
+  console.error("bad shard configuration: shard=" + SHARD + " shards=" + SHARDS);
+  process.exit(5);
+}
 const OUT = path.resolve(arg("out", path.join(REPO_ROOT, "out")));
 const PORT = parseInt(arg("port", String(4173 + SHARD)), 10);
-const NO_SAT = argv.includes("--no-sat");
+const NO_SAT = argv.includes("--no-sat") || String(process.env.NO_SAT ?? "").toLowerCase() === "true";
 const LIMIT = parseInt(arg("limit", "0"), 10);
 
 const plan = JSON.parse(fs.readFileSync(PLAN_PATH, "utf8"));

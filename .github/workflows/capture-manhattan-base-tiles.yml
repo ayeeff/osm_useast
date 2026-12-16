@@ -1,0 +1,153 @@
+name: Capture Manhattan base tiles
+
+# Renders the Manhattan Island base-tile set with the vendored isometric
+# renderer (scripts/isometric-render) on GitHub Actions runners.
+#
+# Two cameras are captured for every cell of the Manhattan z14 grid:
+#   topdown  the repo's flagship recipe - zoom 15.0, pitch 34, vector only.
+#            A 1024px capture at zoom 15.0 spans exactly one native z14 tile,
+#            so the 1/2 slice lands on the real web-mercator tile grid.
+#   iso3d    the legacy isometric.nyc camera - azimuth -15, elevation -45
+#            (pitch 58), view_height solved so the capture covers the cell.
+#
+# Output: one workflow artifact, "manhattan-base-tiles", containing
+#   z14/      33 x 512x512 PNG   top-down base tiles
+#   z15/      132 x 512x512 PNG  top-down z15 children
+#   z14-3d/   33 x 512x512 PNG   isometric.nyc 3D base tiles
+#   z15-3d/   132 x 512x512 PNG  isometric.nyc 3D z15 tiles
+#   manifest.json
+#
+# The plan is committed at scripts/isometric-capture/manhattan-base-tiles-plan.json
+# so the runner never needs network access to build the job list.
+
+on:
+  workflow_dispatch:
+    inputs:
+      shards:
+        description: "Parallel shard count (one runner per shard)"
+        required: false
+        default: "10"
+      no_sat:
+        description: "Vector-only renders (skip ESRI satellite + terrarium DEM)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capture-manhattan-base-tiles
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve the shard matrix
+        id: plan
+        run: |
+          set -euo pipefail
+          PLAN=scripts/isometric-capture/manhattan-base-tiles-plan.json
+          test -f "$PLAN" || { echo "::error::missing $PLAN"; exit 1; }
+          TASKS=$(jq '.tasks | length' "$PLAN")
+          N=$(printf '%s' '${{ inputs.shards }}' | tr -cd '0-9')
+          [ -z "$N" ] && N=10
+          [ "$N" -lt 1 ] && N=1
+          [ "$N" -gt 40 ] && N=40
+          if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
+          echo "tasks=$TASKS  shards=$N"
+          SHARDS=$(seq 0 $((N-1)) | jq -R -s -c 'split(",")')
+          echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
+          echo "shard_count=$N" >> "$GITHUB_OUTPUT"
+
+  capture:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install capture dependencies
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund playwright@latest sharp@0.33.5
+          npx playwright install --with-deps chromium
+
+      - name: Build the isometric renderer
+        working-directory: scripts/isometric-render
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Capture shard ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/capture-base-tiles.mjs \
+            --plan scripts/isometric-capture/manhattan-base-tiles-plan.json \
+            --shard ${{ matrix.shard }} \
+            --shards ${{ needs.plan.outputs.shard_count }} \
+            --out out \
+            ${{ inputs.no_sat && '--no-sat' || '' }}
+
+      - name: Upload shard ${{ matrix.shard }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: manhattan-base-tiles-shard-${{ matrix.shard }}
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
+
+  merge:
+    needs: capture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install merge dependencies
+        run: |
+          set -euo pipefail
+          npm install --no-save --no-audit --no-fund sharp@0.33.5
+
+      - name: Download every shard
+        uses: actions/download-artifact@v4
+        with:
+          pattern: manhattan-base-tiles-shard-*
+          path: merged
+
+      - name: Merge and audit
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/merge-base-tiles.mjs \
+            --in merged \
+            --out out-final \
+            --plan scripts/isometric-capture/manhattan-base-tiles-plan.json
+
+      - name: Upload the merged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: manhattan-base-tiles
+          path: out-final/
+          retention-days: 30
+          if-no-files-found: error

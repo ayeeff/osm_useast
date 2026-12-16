@@ -1,3 +1,5 @@
 work/
 artifact/
 *.log
+node_modules/
+scripts/isometric-render/dist/

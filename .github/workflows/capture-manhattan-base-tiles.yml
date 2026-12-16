@@ -73,6 +73,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build the capture plan
+        id: plan
         env:
           MODE: ${{ inputs.mode }}
           CITY: ${{ inputs.city }}
@@ -93,8 +94,9 @@ jobs:
           [ "$N" -gt 40 ] && N=40
           if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
           echo "tasks=$TASKS  shards=$N  city=$CITY"
-          SHARDS=$(seq 0 $((N-1)) | jq -R -s -c 'split(",")')
-          echo "shards=$SHARDS" >> "$GITHUB_OUTPUT"
+          # comma-joined JSON array of shard indices: [0,1,2,...]
+          SHARDS=$(seq -s, 0 $((N-1)))
+          echo "shards=[$SHARDS]" >> "$GITHUB_OUTPUT"
           echo "shard_count=$N" >> "$GITHUB_OUTPUT"
 
   capture:

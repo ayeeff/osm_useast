@@ -59,13 +59,20 @@ for (const t of plan.tasks) {
   }
 }
 
+// Same rule as the per-shard audit: an empty render is flat AND dark.
+// Open water is flat but bright, so it must not fail the merge.
+const BLANK_STDDEV = 6;
+const BLANK_MEAN = 45;
 const blanks = [];
 let minStd = Infinity;
 for (const rel of copied) {
   const st = await sharp(path.join(OUT, rel)).stats();
   const avg = st.channels.reduce((a, c) => a + c.stdev, 0) / st.channels.length;
+  const mean = st.channels.slice(0, 3).reduce((a, c) => a + c.mean, 0) / 3;
   minStd = Math.min(minStd, avg);
-  if (avg < 6) blanks.push({ file: rel, stddev: +avg.toFixed(2) });
+  if (avg < BLANK_STDDEV && mean < BLANK_MEAN) {
+    blanks.push({ file: rel, stddev: +avg.toFixed(2), mean: +mean.toFixed(1) });
+  }
 }
 
 const manifest = {

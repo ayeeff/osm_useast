@@ -170,7 +170,12 @@ jobs:
           N=$(printf '%s' '${{ inputs.shards }}' | tr -cd '0-9')
           [ -z "$N" ] && N=6
           [ "$N" -lt 1 ] && N=1
-          [ "$N" -gt 40 ] && N=40
+          # A recovery run names its shards explicitly, so the total may be
+          # large: one runner per task turns a two-and-a-half hour shard
+          # into a couple of minutes. Without an explicit list, keep the
+          # matrix small.
+          if [ -n "${{ inputs.shard_ids }}" ]; then MAX_N=5000; else MAX_N=40; fi
+          [ "$N" -gt "$MAX_N" ] && N=$MAX_N
           if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
           echo "tasks=$TASKS  shards=$N  city=$CITY"
           # The matrix is the full 0..N-1 range, optionally narrowed to the
@@ -339,6 +344,9 @@ jobs:
 
   merge:
     needs: [plan, capture]
+    # The merge is the gate, not the capture job's exit code: a shard that
+    # fails still uploads its tiles, and the merge audit counts them.
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

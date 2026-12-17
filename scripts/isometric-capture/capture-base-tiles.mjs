@@ -282,19 +282,32 @@ fs.mkdirSync(OUT, { recursive: true });
 fs.writeFileSync(path.join(OUT, "shard-" + SHARD + "-manifest.json"), JSON.stringify(shardManifest, null, 1));
 
 // blank-tile audit so a silently black render cannot pass unnoticed
+// A tile is only an empty render when it is BOTH flat and dark. Open
+// water is a uniform gradient: it is flat, but it is as bright as the rest
+// of the map (mean ~106), so a flatness-only test rejects good ocean tiles
+// and takes a whole shard down with them.
+const BLANK_STDDEV = 6;
+const BLANK_MEAN = 45;
 let audited = 0;
 let blanks = [];
+let flattest = [];
 for (const rec of shardManifest.tasks) {
   for (const tl of rec.tiles || []) {
     const p = path.join(OUT, tl.file);
     const st = await sharp(p).stats();
     const avg = st.channels.reduce((a, c) => a + c.stdev, 0) / st.channels.length;
-    if (avg < 6) blanks.push({ file: tl.file, stddev: +avg.toFixed(2) });
+    const mean = st.channels.slice(0, 3).reduce((a, c) => a + c.mean, 0) / 3;
+    flattest.push({ file: tl.file, stddev: +avg.toFixed(2), mean: +mean.toFixed(1) });
+    if (avg < BLANK_STDDEV && mean < BLANK_MEAN) {
+      blanks.push({ file: tl.file, stddev: +avg.toFixed(2), mean: +mean.toFixed(1) });
+    }
     audited++;
   }
 }
-fs.writeFileSync(path.join(OUT, "shard-" + SHARD + "-audit.json"), JSON.stringify({ audited, blanks }, null, 1));
+flattest.sort((a, b) => a.stddev - b.stddev);
+fs.writeFileSync(path.join(OUT, "shard-" + SHARD + "-audit.json"), JSON.stringify({ audited, blanks, flattest: flattest.slice(0, 20) }, null, 1));
 console.log("tiles written: " + audited + "   blank: " + blanks.length + "   console errors: " + consoleErrors.length);
+console.log("flattest tiles: " + JSON.stringify(flattest.slice(0, 5)));
 if (blanks.length) {
   console.error("BLANK TILES: " + JSON.stringify(blanks.slice(0, 20)));
   process.exit(2);

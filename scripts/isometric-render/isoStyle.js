@@ -76,7 +76,7 @@ function roofPatternExpression(heightExpr) {
   return ["case", ["<", heightExpr, 22], lowRoofs, ["<", heightExpr, 55], midRoofs, highRoofs];
 }
 
-function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr, boxline = false) {
+function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr, boxline = false, buildingSource = "vec") {
   if (boxline) {
     // Flat, high-contrast prism: mid-tone walls + bright roof cap, no window
     // patterns. Combined with the mask-pass ink outlines this reads as a clean
@@ -85,9 +85,10 @@ function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr, boxline = false)
       {
         id: "buildings-3d-walls",
         type: "fill-extrusion",
-        source: "vec",
+        source: buildingSource,
         "source-layer": sourceLayer,
         minzoom: 11,
+        filter: ["!=", ["get", "is_underground"], true],
         paint: {
           "fill-extrusion-height": hExpr,
           "fill-extrusion-base": minHeightExpr,
@@ -99,8 +100,10 @@ function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr, boxline = false)
       {
         id: "buildings-3d-roofs",
         type: "fill-extrusion",
-        source: "vec",
+        source: buildingSource,
         "source-layer": sourceLayer,
+        minzoom: 11,
+        filter: ["!=", ["get", "is_underground"], true],
         minzoom: 11,
         paint: {
           "fill-extrusion-height": ["+", hExpr, 0.35],
@@ -342,7 +345,7 @@ export function buildProtomapsStyleLayers(options = {}) {
 // Building-only flat colour mask for the box-line ink pass.
 // background = 0, walls = 154, roofs = 255 so a local range threshold cleanly
 // separates silhouette (bg/wall) and roofline (wall/roof) edges.
-export function buildOpenMapTilesBoxMaskLayers() {
+export function buildOpenMapTilesBoxMaskLayers({ buildingSource = "vec" } = {}) {
   const hExpr = ["coalesce", ["get", "render_height"], ["get", "height"], 12];
   const minHExpr = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0];
   return [
@@ -350,9 +353,10 @@ export function buildOpenMapTilesBoxMaskLayers() {
     {
       id: "mask-walls",
       type: "fill-extrusion",
-      source: "vec",
+      source: buildingSource,
       "source-layer": "building",
       minzoom: 11,
+      filter: ["!=", ["get", "is_underground"], true],
       paint: {
         "fill-extrusion-height": hExpr,
         "fill-extrusion-base": minHExpr,
@@ -364,9 +368,10 @@ export function buildOpenMapTilesBoxMaskLayers() {
     {
       id: "mask-roofs",
       type: "fill-extrusion",
-      source: "vec",
+      source: buildingSource,
       "source-layer": "building",
       minzoom: 11,
+      filter: ["!=", ["get", "is_underground"], true],
       paint: {
         "fill-extrusion-height": ["+", hExpr, 0.35],
         "fill-extrusion-base": ["max", 0, ["-", hExpr, 0.8]],
@@ -379,7 +384,7 @@ export function buildOpenMapTilesBoxMaskLayers() {
 }
 
 export function buildOpenMapTilesStyleLayers(options = {}) {
-  const { enableSatellite = true, enableTerrain = true, boxline = false } = options;
+  const { enableSatellite = true, enableTerrain = true, boxline = false, buildingSource = "vec" } = options;
   const hExpr = ["coalesce", ["get", "render_height"], ["get", "height"], 12];
   const minHExpr = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0];
   const parkOpacity = enableSatellite ? 0.45 : 0.92;
@@ -486,7 +491,7 @@ export function buildOpenMapTilesStyleLayers(options = {}) {
               "fill-extrusion-opacity": 0.96,
             },
       },
-      ...buildBuildingLayers("building", hExpr, minHExpr, boxline),
+      ...buildBuildingLayers("building", hExpr, minHExpr, boxline, buildingSource),
     ],
   };
 }

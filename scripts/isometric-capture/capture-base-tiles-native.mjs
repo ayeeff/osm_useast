@@ -12,6 +12,11 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const mbgl = require("@maplibre/maplibre-gl-native");
 const sharp = require("sharp");
+import {
+  OVERTURE_TILE_TEMPLATE,
+  createOvertureBuildingSource,
+  isOvertureTileUrl,
+} from "./overture-buildings.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -35,6 +40,11 @@ const NO_SAT = argv.includes("--no-sat") || String(process.env.NO_SAT ?? "").toL
 // whose silhouette/roofline edges become 1px ink outlines on the final tile.
 const BOXLINE = argv.includes("--boxline") || ["1", "true"].includes(String(process.env.BOXLINE ?? "").toLowerCase());
 const LIMIT = parseInt(arg("limit", "0"), 10);
+// Box-line renders take building footprints from Overture (OSM + ML buildings)
+// so streets that OSM maps without footprints still get real box buildings.
+const OVERTURE_FILL = BOXLINE && !argv.includes("--no-overture") &&
+  String(process.env.OVERTURE_FILL ?? "true").toLowerCase() !== "false";
+const overtureBuildings = OVERTURE_FILL ? createOvertureBuildingSource() : null;
 
 const plan = JSON.parse(fs.readFileSync(PLAN_PATH, "utf8"));
 const myTasks = plan.tasks.filter((_, i) => i % SHARDS === SHARD).slice(0, LIMIT > 0 ? LIMIT : undefined);
@@ -221,8 +231,11 @@ async function fetchCached(url) {
 
 const map = new mbgl.Map({
   request(req, callback) {
-    fetchCached(req.url)
-      .then((data) => (data ? callback(null, { data }) : callback(null, {})))
+    const source = overtureBuildings && isOvertureTileUrl(req.url)
+      ? overtureBuildings.handleUrl(req.url)
+      : fetchCached(req.url);
+    source
+      .then((data) => (data && data.length ? callback(null, { data }) : callback(null, {})))
       .catch((err) => callback(err));
   },
   ratio: 1,
@@ -236,18 +249,28 @@ function computeZoom(lat, viewHeightMeters, heightPx) {
 }
 
 function buildStyle({ enableSatellite = false, boxline = false, mask = false } = {}) {
+  const useOverture = (boxline || mask) && overtureBuildings;
   const sources = {
     vec: { type: "vector", url: OPENFREEMAP_TILEJSON },
   };
+  if (useOverture) {
+    sources.ovb = {
+      type: "vector",
+      tiles: [OVERTURE_TILE_TEMPLATE],
+      minzoom: 0,
+      maxzoom: 14,
+    };
+  }
+  const buildingSource = useOverture ? "ovb" : "vec";
   if (mask) {
     return {
       version: 8,
       light: { anchor: "viewport", color: "#ffffff", intensity: 0, position: [0, 90, 0] },
       sources,
-      layers: buildOpenMapTilesBoxMaskLayers(),
+      layers: buildOpenMapTilesBoxMaskLayers({ buildingSource }),
     };
   }
-  const styleOpts = { enableSatellite, enableTerrain: false, boxline };
+  const styleOpts = { enableSatellite, enableTerrain: false, boxline, buildingSource };
   const { baseLayers, overlayLayers } = buildOpenMapTilesStyleLayers(styleOpts);
   if (enableSatellite) {
     sources.sat = { type: "raster", tiles: [ESRI_SATELLITE_TILES], tileSize: 256, maxzoom: 18 };

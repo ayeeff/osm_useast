@@ -4,4 +4,5 @@ artifact/
 node_modules/
 scripts/isometric-render/dist/
 scratch-test*/
+scratch/
 jobs.json

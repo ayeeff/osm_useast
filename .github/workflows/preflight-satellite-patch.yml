@@ -1,0 +1,212 @@
+name: Preflight Satellite Patch (stage-1 gates, zero cost)
+
+# The preflight runner: for each city it gates the R2 sources, patches the
+# forest + water tiles, and runs the stage-1 gate set that decides which cells
+# may enter a paid FLUX render. It never calls a model and never spends credit.
+# The only money figure it prints is the estimate for the stage that follows.
+#
+# The stage-1 gate scripts are checked out from ayeeff/imageschedule at run time
+# rather than vendored, so the gates stay in one place.
+
+on:
+  workflow_dispatch:
+    inputs:
+      city:
+        description: "City slug (e.g. newyork). Ignored when cities is set."
+        required: false
+        default: ""
+        type: string
+      cities:
+        description: "Comma-separated city slugs to run as a matrix"
+        required: false
+        default: ""
+        type: string
+      style:
+        description: "Style key for the jobs file (isometric, sinosphere, cyberpunk, ...)"
+        required: false
+        default: "isometric"
+        type: string
+      ref:
+        description: "Style reference image (default <style>_ref_16x9.jpg)"
+        required: false
+        default: ""
+        type: string
+      limit:
+        description: "Max cells to run (0 = all). Capped runs spread across the city."
+        required: false
+        default: "0"
+        type: string
+      min_water_tiles:
+        description: "Patched water tiles the sample gate must find"
+        required: false
+        default: "3"
+        type: string
+      min_forest_tiles:
+        description: "Patched forest tiles the sample gate must find (0 for desert cities)"
+        required: false
+        default: "3"
+        type: string
+      patch_archives:
+        description: "Run the forest + water archive patch (R2 -> R2) before the gates"
+        required: false
+        default: "true"
+        type: string
+      force:
+        description: "Rebuild the patched archive even if one already exists"
+        required: false
+        default: "false"
+        type: string
+      preflight_ref:
+        description: "ayeeff/imageschedule ref holding the stage-1 gate scripts"
+        required: false
+        default: "main"
+        type: string
+      upload_images:
+        description: "Upload every extracted cell image (only sane for a capped run)"
+        required: false
+        default: "false"
+        type: string
+  workflow_call:
+    inputs:
+      city:
+        required: false
+        type: string
+        default: ""
+      cities:
+        required: false
+        type: string
+        default: ""
+      style:
+        required: false
+        type: string
+        default: "isometric"
+      ref:
+        required: false
+        type: string
+        default: ""
+      limit:
+        required: false
+        type: string
+        default: "0"
+      min_water_tiles:
+        required: false
+        type: string
+        default: "3"
+      min_forest_tiles:
+        required: false
+        type: string
+        default: "3"
+      patch_archives:
+        required: false
+        type: string
+        default: "true"
+      force:
+        required: false
+        type: string
+        default: "false"
+      preflight_ref:
+        required: false
+        type: string
+        default: "main"
+      upload_images:
+        required: false
+        type: string
+        default: "false"
+    secrets: inherit
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      cities: ${{ steps.pick.outputs.cities }}
+      style: ${{ steps.pick.outputs.style }}
+      ref: ${{ steps.pick.outputs.ref }}
+    steps:
+      - id: pick
+        env:
+          IN_CITY: ${{ inputs.city }}
+          IN_CITIES: ${{ inputs.cities }}
+          IN_STYLE: ${{ inputs.style }}
+          IN_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${IN_CITIES:-}" ]; then LIST="$IN_CITIES"; else LIST="${IN_CITY:-}"; fi
+          if [ -z "$LIST" ]; then echo "city or cities is required" >&2; exit 2; fi
+          JSON=$(printf '%s\n' "$LIST" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^$' | awk '{printf "\"%s\",",$0}' | sed 's/,$//')
+          echo "cities=[$JSON]" >> "$GITHUB_OUTPUT"
+          echo "style=${IN_STYLE:-isometric}" >> "$GITHUB_OUTPUT"
+          echo "ref=${IN_REF:-}" >> "$GITHUB_OUTPUT"
+          echo "plan -> [$JSON] style=${IN_STYLE:-isometric}"
+
+  preflight:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        city: ${{ fromJson(needs.plan.outputs.cities) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install the runner dependencies
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3
+      - name: Check out the stage-1 gate scripts
+        uses: actions/checkout@v4
+        with:
+          repository: ayeeff/imageschedule
+          ref: ${{ inputs.preflight_ref || 'main' }}
+          path: preflight
+      - name: Install the gate script dependencies
+        working-directory: preflight
+        run: npm install --no-audit --no-fund
+      - name: Run the preflight runner
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CITY: ${{ matrix.city }}
+          STYLE: ${{ needs.plan.outputs.style }}
+          REF: ${{ needs.plan.outputs.ref }}
+          IN_LIMIT: ${{ inputs.limit }}
+          IN_MIN_WATER: ${{ inputs.min_water_tiles }}
+          IN_MIN_FOREST: ${{ inputs.min_forest_tiles }}
+          IN_PATCH_ARCHIVES: ${{ inputs.patch_archives }}
+          IN_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ARGS="--city ${CITY} --work-dir work --preflight-root preflight --style ${STYLE}"
+          if [ -n "${REF:-}" ]; then ARGS="${ARGS} --ref ${REF}"; fi
+          ARGS="${ARGS} --limit ${IN_LIMIT:-0} --min-water-tiles ${IN_MIN_WATER:-3} --min-forest-tiles ${IN_MIN_FOREST:-3}"
+          if [ "${IN_PATCH_ARCHIVES:-true}" = "true" ]; then ARGS="${ARGS} --patch-archives true"; else ARGS="${ARGS} --patch-archives false"; fi
+          if [ "${IN_FORCE:-false}" = "true" ]; then ARGS="${ARGS} --force"; fi
+          node scripts/isometric-capture/run-preflight.mjs ${ARGS}
+      - name: Upload the preflight report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preflight-${{ matrix.city }}
+          path: |
+            work/preflight.json
+            work/preflight-report.md
+            work/preflight-summary.json
+            work/jobs.json
+            work/satellite-gate.json
+            work/sample/
+          if-no-files-found: warn
+      - name: Upload every extracted cell image
+        if: always() && inputs.upload_images == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: preflight-images-${{ matrix.city }}
+          path: |
+            work/satellite-raw/
+            work/satellite-patched/
+          if-no-files-found: warn

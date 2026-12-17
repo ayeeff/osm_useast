@@ -53,16 +53,28 @@ function run(cmd, args, opts = {}) {
   });
 }
 
-async function waitForServer(url, timeoutMs = 120000) {
+async function probe(url) {
+  try {
+    const res = await fetch(url);
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    return { ok: false, status: "ERR " + String((err && err.message) || err).slice(0, 120) };
+  }
+}
+
+async function waitForServer(url, timeoutMs = 45000) {
   const t0 = Date.now();
+  const alt = url.replace("127.0.0.1", "localhost");
+  let last = "no attempt";
   while (Date.now() - t0 < timeoutMs) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return true;
-    } catch {}
+    for (const u of alt === url ? [url] : [url, alt]) {
+      const p = await probe(u);
+      if (p.ok) return true;
+      last = u + " -> " + p.status;
+    }
     await new Promise((r) => setTimeout(r, 500));
   }
-  throw new Error("renderer did not come up at " + url);
+  throw new Error("renderer did not come up at " + url + " (last: " + last + ")");
 }
 
 // refuse to run against a foreign server already on the port: that would
@@ -80,18 +92,37 @@ async function assertPortFree(port) {
 }
 await assertPortFree(PORT);
 
+const BASE_URL = "http://127.0.0.1:" + PORT;
+
+// The renderer is a local vite preview server. One runner in twenty came up
+// with vite reporting its URL but never answering the health check, and that
+// shard lost all 182 of its tasks. Starting it is cheap, so it is retried:
+// a flaky bind must not cost a shard.
+async function startRenderer(attempts = 3) {
+  for (let a = 1; a <= attempts; a++) {
+    const srv = spawn("npx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"], {
+      cwd: RENDERER_DIR,
+      stdio: "inherit",
+      shell: process.platform === "win32",
+    });
+    try {
+      await waitForServer(BASE_URL + "/");
+      console.log("renderer up on attempt " + a);
+      return srv;
+    } catch (err) {
+      console.error("renderer attempt " + a + "/" + attempts + " failed: " + err.message);
+      try { srv.kill("SIGKILL"); } catch {}
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+  throw new Error("renderer did not come up on port " + PORT + " after " + attempts + " attempts");
+}
+
 console.log("starting renderer preview on port " + PORT);
-const server = spawn("npx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"], {
-  cwd: RENDERER_DIR,
-  stdio: "inherit",
-  shell: process.platform === "win32",
-});
+const server = await startRenderer();
 const shutdown = () => { try { server.kill(); } catch {} };
 process.on("exit", shutdown);
 process.on("SIGINT", () => { shutdown(); process.exit(130); });
-
-const BASE_URL = "http://127.0.0.1:" + PORT;
-await waitForServer(BASE_URL + "/");
 
 // ---------------------------------------------------------------- browser
 const launchArgs = [

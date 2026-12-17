@@ -285,21 +285,49 @@ const ESRI_SATELLITE_TILES =
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 
 const tileCache = new Map();
+const inFlight = new Map();
 const MAX_CACHE = 512;
+
+async function fetchWithTimeout(url, timeoutMs = 15000) {
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) {
+        if (res.status === 204 || res.status === 404) return null;
+        if (res.status >= 500 && attempt < 3) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw new Error(`HTTP ${res.status} for ${url}`);
+      }
+      return Buffer.from(await res.arrayBuffer());
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 3) await new Promise((r) => setTimeout(r, 400 * attempt));
+    }
+  }
+  throw lastErr;
+}
 
 async function fetchCached(url) {
   if (tileCache.has(url)) return tileCache.get(url);
-  const res = await fetch(url);
-  if (!res.ok) {
-    if (res.status === 204 || res.status === 404) return null;
-    throw new Error(`HTTP ${res.status} for ${url}`);
-  }
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (tileCache.size >= MAX_CACHE) {
-    tileCache.delete(tileCache.keys().next().value);
-  }
-  tileCache.set(url, buf);
-  return buf;
+  if (inFlight.has(url)) return inFlight.get(url);
+  const p = fetchWithTimeout(url).then((buf) => {
+    inFlight.delete(url);
+    if (buf) {
+      if (tileCache.size >= MAX_CACHE) {
+        tileCache.delete(tileCache.keys().next().value);
+      }
+      tileCache.set(url, buf);
+    }
+    return buf;
+  }, (err) => {
+    inFlight.delete(url);
+    throw err;
+  });
+  inFlight.set(url, p);
+  return p;
 }
 
 const map = new mbgl.Map({
@@ -356,9 +384,21 @@ function registerTexturesOnMap(nativeMap) {
   registerSurfaceTextures(adapter);
 }
 
-function renderTask(nativeMap, opts) {
+function renderTask(nativeMap, opts, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
-    nativeMap.render(opts, (err, buffer) => (err ? reject(err) : resolve(buffer)));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`nativeMap.render timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    nativeMap.render(opts, (err, buffer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(buffer);
+    });
   });
 }
 

@@ -299,8 +299,9 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb libgl1-mesa-dri libegl1 libgles2
+          sudo apt-get install -y -qq xvfb libopengl0 libgl1 libglx0 libglvnd0 libgl1-mesa-dri libegl1 libgles2 libgbm1 libx11-6 libcurl4
           npm install --no-save --no-audit --no-fund @maplibre/maplibre-gl-native sharp@0.33.5 @aws-sdk/client-s3
+          node -e "require('@maplibre/maplibre-gl-native')"
 
       - name: Capture shard ${{ matrix.shard }}
         env:
@@ -328,7 +329,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x1024x24" node scripts/isometric-capture/capture-base-tiles-native.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
 
       - name: Upload shard ${{ matrix.shard }} directly to R2
-        if: always()
+        if: success()
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

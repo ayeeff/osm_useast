@@ -144,6 +144,10 @@ on:
 
 permissions:
   contents: read
+  # The called capture workflow requests actions: read for the merge job artifact
+  # pulls. An explicit permissions block on the CALLER restricts the callee to
+  # it, so without this the call fails at startup with "actions: none".
+  actions: read
 
 concurrency:
   group: city-flight-${{ inputs.scope }}-${{ inputs.cities }}

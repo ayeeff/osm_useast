@@ -60,8 +60,16 @@ on:
       patch_satellite:
         type: boolean
         default: true
+    # Named secrets this workflow needs. The caller passes them with
+    # `secrets: inherit`; `inherit` is only valid on the CALLING job, not
+    # under on.workflow_call, where GitHub rejects the whole workflow.
     secrets:
-      inherit
+      CF_ACCOUNT_ID:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
   workflow_dispatch:
     inputs:
       mode:

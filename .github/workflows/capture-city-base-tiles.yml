@@ -431,6 +431,17 @@ jobs:
           set -euo pipefail
           node scripts/isometric-capture/merge-base-tiles.mjs --in merged --out out-final --plan plan.json
 
+      # The merge audit flags a tile as blank when its standard deviation is
+      # low. Open water is a uniform gradient and sits just above that line,
+      # so this second pass separates an empty render (dark and flat) from a
+      # tile that is legitimately flat, and writes the report into the artifact.
+      - name: Verify the merged tiles
+        if: always()
+        run: |
+          set +e
+          node scripts/isometric-capture/verify-3d-tiles.mjs --in out-final --plan plan.json
+          echo "verify exit=$?"
+
       - name: Upload the merged artifact
         if: always()
         uses: actions/upload-artifact@v4

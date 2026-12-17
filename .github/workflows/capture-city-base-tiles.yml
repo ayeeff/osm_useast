@@ -108,6 +108,14 @@ on:
         description: "Parallel shard count (one runner per shard)"
         required: false
         default: "6"
+      shard_ids:
+        description: "Optional comma-separated shard indices to run (empty = all). Use to recover a single failed shard."
+        required: false
+        default: ""
+      merge_run_ids:
+        description: "Optional comma-separated workflow run ids whose shard artifacts to merge alongside this run's"
+        required: false
+        default: ""
       no_sat:
         description: "Vector-only renders (skip ESRI satellite + terrarium DEM)"
         type: boolean
@@ -162,9 +170,16 @@ jobs:
           [ "$N" -gt 40 ] && N=40
           if [ "$N" -gt "$TASKS" ]; then N=$TASKS; fi
           echo "tasks=$TASKS  shards=$N  city=$CITY"
-          # comma-joined JSON array of shard indices: [0,1,2,...]
-          SHARDS=$(seq -s, 0 $((N-1)))
-          echo "shards=[$SHARDS]" >> "$GITHUB_OUTPUT"
+          # The matrix is the full 0..N-1 range, optionally narrowed to the
+          # shard indices named by shard_ids. shard_count stays N so the
+          # capture script's i % SHARDS task split is unchanged.
+          N_SHARDS="$N" SHARD_IDS="${{ inputs.shard_ids }}" node -e '
+            const N = Number(process.env.N_SHARDS);
+            const ids = (process.env.SHARD_IDS || "").split(/[,\s]+/).filter(Boolean).map(Number);
+            const all = Array.from({ length: N }, (_, i) => i);
+            const sel = ids.length ? all.filter((i) => ids.includes(i)) : all;
+            console.log("shards=" + JSON.stringify(sel));
+          ' >> "$GITHUB_OUTPUT"
           echo "shard_count=$N" >> "$GITHUB_OUTPUT"
 
   # The water+forest satellite patcher. It reads two objects from R2 and writes
@@ -359,6 +374,19 @@ jobs:
         with:
           pattern: base-tiles-${{ inputs.city }}-shard-*
           path: merged
+
+      - name: Download shards from earlier runs
+        if: inputs.merge_run_ids != ''
+        env:
+          MERGE_RUN_IDS: ${{ inputs.merge_run_ids }}
+        run: |
+          set -euo pipefail
+          for RUN in $(echo "$MERGE_RUN_IDS" | tr ',' ' '); do
+            [ -z "$RUN" ] && continue
+            echo "pulling shard artifacts from run $RUN"
+            gh run download "$RUN" --repo "$GITHUB_REPOSITORY" \
+              --pattern "base-tiles-${{ inputs.city }}-shard-*" --dir merged
+          done
 
       - name: Merge and audit
         run: |

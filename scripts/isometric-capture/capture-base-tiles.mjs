@@ -36,7 +36,13 @@ if (!Number.isFinite(SHARD) || !Number.isFinite(SHARDS) || SHARDS < 1) {
   process.exit(5);
 }
 const OUT = path.resolve(arg("out", path.join(REPO_ROOT, "out")));
-const PORT = parseInt(arg("port", String(4173 + SHARD)), 10);
+// The renderer port is assigned by the OS unless one is forced. A fixed
+// 4173+shard port is a trap: on the runner image shard 17's port (4190)
+// bound, printed its URL, and then never answered the health check -- and
+// that shard lost every one of its 182 tasks, twice. An OS-assigned port
+// cannot collide with whatever the image is already listening on.
+const PORT_ARG = parseInt(arg("port", "0"), 10);
+let PORT = PORT_ARG;
 const NO_SAT = argv.includes("--no-sat") || String(process.env.NO_SAT ?? "").toLowerCase() === "true";
 const LIMIT = parseInt(arg("limit", "0"), 10);
 
@@ -77,6 +83,31 @@ async function waitForServer(url, timeoutMs = 45000) {
   throw new Error("renderer did not come up at " + url + " (last: " + last + ")");
 }
 
+async function pickFreePort() {
+  const net = await import("node:net");
+  return await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+// Kill the whole process tree. `npx` spawns `vite` as a child, so killing
+// npx alone leaves vite holding the port and the next attempt dies with
+// EADDRINUSE instead of getting a clean retry.
+function killTree(srv) {
+  try {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/pid", String(srv.pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      try { process.kill(-srv.pid, "SIGKILL"); } catch { try { srv.kill("SIGKILL"); } catch {} }
+    }
+  } catch {}
+}
+
 // refuse to run against a foreign server already on the port: that would
 // silently capture the wrong renderer build
 async function assertPortFree(port) {
@@ -90,35 +121,38 @@ async function assertPortFree(port) {
     srv.listen(port, "127.0.0.1", () => srv.close(resolve));
   });
 }
-await assertPortFree(PORT);
+let BASE_URL = "";
 
-const BASE_URL = "http://127.0.0.1:" + PORT;
-
-// The renderer is a local vite preview server. One runner in twenty came up
-// with vite reporting its URL but never answering the health check, and that
-// shard lost all 182 of its tasks. Starting it is cheap, so it is retried:
-// a flaky bind must not cost a shard.
-async function startRenderer(attempts = 3) {
+// The renderer is a local vite preview server. Starting it is cheap, so a
+// failed bind is retried on a FRESH port each time; a flaky port must not
+// cost a shard 182 tasks.
+async function startRenderer(attempts = 4) {
   for (let a = 1; a <= attempts; a++) {
-    const srv = spawn("npx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"], {
+    const port = PORT_ARG || (await pickFreePort());
+    if (PORT_ARG) await assertPortFree(PORT_ARG);
+    const base = "http://127.0.0.1:" + port;
+    const srv = spawn("npx", ["vite", "preview", "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
       cwd: RENDERER_DIR,
       stdio: "inherit",
       shell: process.platform === "win32",
+      detached: process.platform !== "win32",
     });
     try {
-      await waitForServer(BASE_URL + "/");
-      console.log("renderer up on attempt " + a);
+      await waitForServer(base + "/");
+      PORT = port;
+      BASE_URL = base;
+      console.log("renderer up on port " + port + " (attempt " + a + "/" + attempts + ")");
       return srv;
     } catch (err) {
-      console.error("renderer attempt " + a + "/" + attempts + " failed: " + err.message);
-      try { srv.kill("SIGKILL"); } catch {}
+      console.error("renderer attempt " + a + "/" + attempts + " failed on port " + port + ": " + err.message);
+      killTree(srv);
       await new Promise((r) => setTimeout(r, 3000));
     }
   }
-  throw new Error("renderer did not come up on port " + PORT + " after " + attempts + " attempts");
+  throw new Error("renderer did not come up after " + attempts + " attempts");
 }
 
-console.log("starting renderer preview on port " + PORT);
+console.log("starting renderer preview");
 const server = await startRenderer();
 const shutdown = () => { try { server.kill(); } catch {} };
 process.on("exit", shutdown);

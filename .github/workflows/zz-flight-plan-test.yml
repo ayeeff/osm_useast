@@ -1,0 +1,94 @@
+name: ZZ flight plan test
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        required: false
+        default: ""
+        type: string
+      scope:
+        required: false
+        default: "archive"
+        type: string
+      cols:
+        required: false
+        default: "26"
+        type: string
+      rows:
+        required: false
+        default: "28"
+        type: string
+      limit:
+        required: false
+        default: "0"
+        type: string
+      cameras:
+        required: false
+        default: "iso3d"
+        type: string
+      render_seconds:
+        required: false
+        default: "8"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      cities_json: ${{ steps.plan.outputs.cities_json }}
+      has_cities: ${{ steps.plan.outputs.has_cities }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the city matrix
+        id: plan
+        env:
+          IN_CITIES: ${{ inputs.cities }}
+          IN_SCOPE: ${{ inputs.scope }}
+          IN_COLS: ${{ inputs.cols }}
+          IN_ROWS: ${{ inputs.rows }}
+          IN_LIMIT: ${{ inputs.limit }}
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/plan-sweep.mjs \
+            --cities "$IN_CITIES" \
+            --scope "$IN_SCOPE" \
+            --cols "$IN_COLS" \
+            --rows "$IN_ROWS" \
+            --limit "$IN_LIMIT" \
+            --out sweep.json
+          CITIES=$(node -e "console.log(JSON.stringify(require('./sweep.json').cities))")
+          echo "cities_json=$CITIES" >> "$GITHUB_OUTPUT"
+          HAS=$(node -e "console.log(require('./sweep.json').cities.length > 0)")
+          echo "has_cities=$HAS" >> "$GITHUB_OUTPUT"
+
+      - name: Estimate the flight
+        id: estimate
+        env:
+          IN_CAMERAS: ${{ inputs.cameras }}
+          IN_RENDER_SECONDS: ${{ inputs.render_seconds }}
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/estimate-flight.mjs \
+            --sweep sweep.json \
+            --cameras "$IN_CAMERAS" \
+            --render-seconds "$IN_RENDER_SECONDS" \
+            --out estimate.json
+          EST=$(node -e "console.log(JSON.stringify(require('./estimate.json')))")
+          echo "estimate=$EST" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Flight estimate"
+            echo ""
+            echo "```"
+            node scripts/isometric-capture/estimate-flight.mjs --sweep sweep.json --cameras "$IN_CAMERAS" --render-seconds "$IN_RENDER_SECONDS"
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+

@@ -328,7 +328,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x1024x24" node scripts/isometric-capture/capture-base-tiles-native.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
 
       - name: Upload shard ${{ matrix.shard }} directly to R2
-        if: always() && secrets.R2_ACCESS_KEY_ID != ''
+        if: always()
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -340,6 +340,10 @@ jobs:
           SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
         run: |
           set -euo pipefail
+          if [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${CF_ACCOUNT_ID:-}" ]; then
+            echo "R2 secrets not configured; skipping direct R2 upload"
+            exit 0
+          fi
           node scripts/isometric-capture/upload-shard-r2.mjs \
             --city "$CITY" \
             --run-id "${{ github.run_id }}" \

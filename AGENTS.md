@@ -211,6 +211,11 @@ pixel-art pass. The camera in this repo does not reproduce it.
 | z14 cells across those cities | 28,544 |
 | 3D tiles (z14 + z15) | 142,720 |
 
+The reusable-workflow calls need the callee permissions the caller does not
+grant by default. An explicit permissions block on the caller restricts the
+callee to it, and the capture workflow asks for actions: read for the merge
+job artifact pulls. Without that grant the call fails at startup with
+actions: none and no job is created, which reads like a missing workflow.
 A full sweep of that many tiles does not fit a free-tier week. It has to be
 chunked and opted into city by city, never dispatched wholesale.
 

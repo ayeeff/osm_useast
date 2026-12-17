@@ -27,6 +27,17 @@ const arg = (n, d) => {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : d;
 };
 const OUT = path.resolve(arg("out", path.join(HERE, "manhattan-base-tiles-plan.json")));
+// which camera passes to plan: both | topdown (2D) | iso3d (3D)
+const CAMERAS = (arg("cameras", "both") || "both").toLowerCase();
+const CAMERA_FILTER = {
+  both: () => true,
+  topdown: (t) => t.kind === "topdown",
+  iso3d: (t) => t.kind === "iso3d",
+};
+if (!CAMERA_FILTER[CAMERAS]) {
+  console.error("--cameras must be one of: both | topdown | iso3d");
+  process.exit(1);
+}
 const poly = JSON.parse(fs.readFileSync(POLYGON, "utf8"));
 const rings = poly.rings;
 
@@ -138,10 +149,14 @@ for (const c of z14) {
   }
 }
 
+const selected = tasks.filter(CAMERA_FILTER[CAMERAS]);
+
 const plan = {
   generatedAt: new Date().toISOString(),
   scope: "Manhattan Island, New York NY (Nominatim polygon 'Manhattan Island')",
+  camerasRequested: CAMERAS,
   grid: `web-mercator z14 (${z14.length} cells intersecting the island) + their ${z14.length * 4} native z15 children`,
+  selectedCameras: CAMERAS,
   cameras: {
     topdown: {
       note: "repo flagship recipe (scripts/build_top100_isometric_pmtiles.mjs)",
@@ -155,11 +170,11 @@ const plan = {
       viewHeightFactor: VIEW_HEIGHT_FACTOR,
     },
   },
-  counts: { z14: z14.length, z15Children: z14.length * 4, tasks: tasks.length },
-  tasks,
+  counts: { z14: z14.length, z15Children: z14.length * 4, tasks: selected.length, tiles: selected.reduce((n, t) => n + t.outputs.length, 0) },
+  tasks: selected,
 };
 fs.writeFileSync(OUT, JSON.stringify(plan, null, 1));
-console.log("z14 cells: " + z14.length + "   z15 children: " + z14.length * 4 + "   tasks: " + tasks.length);
+console.log("z14 cells: " + z14.length + "   z15 children: " + z14.length * 4 + "   tasks: " + selected.length + "   tiles: " + plan.counts.tiles);
 console.log("topdown span deg: " + plan.cameras.topdown.spanDeg + "  (native z14 = 0.02197265625)");
 console.log("sample topdown viewHeight-equivalent footprint: " + plan.tasks.find((t) => t.kind === "iso3d" && t.z === 14).footprintM + " m");
 console.log("wrote " + OUT);

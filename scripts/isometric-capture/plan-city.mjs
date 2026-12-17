@@ -30,6 +30,17 @@ const CITY = arg("city", "unknown");
 const LAT = parseFloat(arg("lat", "0"));
 const LON = parseFloat(arg("lon", "0"));
 const CELLS = Math.max(1, parseInt(arg("cells", "2"), 10));
+// which camera passes to plan: both | topdown (2D) | iso3d (3D)
+const CAMERAS = (arg("cameras", "both") || "both").toLowerCase();
+const CAMERA_FILTER = {
+  both: () => true,
+  topdown: (t) => t.kind === "topdown",
+  iso3d: (t) => t.kind === "iso3d",
+};
+if (!CAMERA_FILTER[CAMERAS]) {
+  console.error("--cameras must be one of: both | topdown | iso3d");
+  process.exit(1);
+}
 const OUT = path.resolve(arg("out", path.join(HERE, "city-plan.json")));
 const SIZE = parseInt(arg("size", "1024"), 10);
 const VIEW_HEIGHT_FACTOR = 1.0352;
@@ -58,15 +69,39 @@ function footprintM(z, lat) {
 }
 
 const Z = 14;
-const cx = lonToTileX(LON, Z);
-const cy = latToTileY(LAT, Z);
-const half = Math.floor(CELLS / 2);
-const x0 = cx - half;
-const y0 = cy - half;
+// Scope is either a cells x cells square around lat/lon, or an explicit bbox
+// (--bbox minLon,minLat,maxLon,maxLat) snapped outward to whole z14 cells.
+const BBOX = (arg("bbox", "") || "").trim();
+let x0, y0, cols, rows;
+let scopeText;
+if (BBOX) {
+  const parts = BBOX.split(/[,\s]+/).map(Number).filter((n) => Number.isFinite(n));
+  if (parts.length !== 4) {
+    console.error("--bbox must be minLon,minLat,maxLon,maxLat (four numbers)");
+    process.exit(1);
+  }
+  const [minLon, minLat, maxLon, maxLat] = parts;
+  x0 = lonToTileX(minLon, Z);
+  const x1 = lonToTileX(maxLon, Z);
+  y0 = latToTileY(maxLat, Z);
+  const y1 = latToTileY(minLat, Z);
+  cols = x1 - x0 + 1;
+  rows = y1 - y0 + 1;
+  scopeText = `${CITY} bbox ${minLon},${minLat},${maxLon},${maxLat}`;
+} else {
+  const cx = lonToTileX(LON, Z);
+  const cy = latToTileY(LAT, Z);
+  const half = Math.floor(CELLS / 2);
+  x0 = cx - half;
+  y0 = cy - half;
+  cols = CELLS;
+  rows = CELLS;
+  scopeText = `${CITY} CBD - ${CELLS}x${CELLS} native z14 block centred on ${LAT}, ${LON}`;
+}
 
 const z14 = [];
-for (let y = y0; y < y0 + CELLS; y++) {
-  for (let x = x0; x < x0 + CELLS; x++) z14.push({ z: Z, x, y });
+for (let y = y0; y < y0 + rows; y++) {
+  for (let x = x0; x < x0 + cols; x++) z14.push({ z: Z, x, y });
 }
 z14.sort((a, b) => a.y - b.y || a.x - b.x);
 
@@ -117,11 +152,15 @@ for (const c of z14) {
   }
 }
 
+const selected = tasks.filter(CAMERA_FILTER[CAMERAS]);
+
 const plan = {
   generatedAt: new Date().toISOString(),
   city: CITY,
-  scope: `${CITY} CBD - ${CELLS}x${CELLS} native z14 block centred on ${LAT}, ${LON}`,
+  camerasRequested: CAMERAS,
+  scope: scopeText + ` [${CAMERAS}]`,
   grid: `web-mercator z14 (${z14.length} cells) + their ${z14.length * 4} native z15 children`,
+  selectedCameras: CAMERAS,
   cameras: {
     topdown: {
       note: "repo flagship recipe (scripts/build_top100_isometric_pmtiles.mjs)",
@@ -135,9 +174,9 @@ const plan = {
       viewHeightFactor: VIEW_HEIGHT_FACTOR,
     },
   },
-  counts: { z14: z14.length, z15Children: z14.length * 4, tasks: tasks.length },
-  tasks,
+  counts: { z14: z14.length, z15Children: z14.length * 4, tasks: selected.length, tiles: selected.reduce((n, t) => n + t.outputs.length, 0) },
+  tasks: selected,
 };
 fs.mkdirSync(path.dirname(OUT), { recursive: true });
 fs.writeFileSync(OUT, JSON.stringify(plan, null, 1));
-console.log(CITY + ": z14 cells " + z14.length + "  z15 children " + z14.length * 4 + "  tasks " + tasks.length + " -> " + OUT);
+console.log(CITY + " [" + CAMERAS + "]: z14 cells " + z14.length + "  z15 children " + z14.length * 4 + "  tasks " + selected.length + "  tiles " + plan.counts.tiles + " -> " + OUT);

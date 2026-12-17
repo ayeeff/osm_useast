@@ -45,6 +45,18 @@ on:
         description: "z14 cells per side of the CBD block (cbd mode)"
         required: false
         default: "2"
+      cameras:
+        description: "Which camera passes to capture: both | topdown (2D) | iso3d (3D)"
+        required: false
+        default: "both"
+      bbox:
+        description: "Optional scope bbox minLon,minLat,maxLon,maxLat (cbd mode). Overrides the cells/lat/lon block."
+        required: false
+        default: ""
+      sat_levels:
+        description: "Levels of patched satellite to extract as AI conditioning images"
+        required: false
+        default: "14"
       shards:
         description: "Parallel shard count (one runner per shard)"
         required: false
@@ -54,6 +66,11 @@ on:
         type: boolean
         required: false
         default: false
+      patch_satellite:
+        description: "Run the water+forest satellite patcher for this city (only if the R2 sources exist)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -80,12 +97,16 @@ jobs:
           LAT: ${{ inputs.lat }}
           LON: ${{ inputs.lon }}
           CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
         run: |
           set -euo pipefail
           if [ "$MODE" = "manhattan" ]; then
-            node scripts/isometric-capture/plan-manhattan.mjs --out plan.json
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
           else
-            node scripts/isometric-capture/plan-city.mjs --city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --out plan.json
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
           fi
           TASKS=$(jq '.tasks | length' plan.json)
           N=$(printf '%s' '${{ inputs.shards }}' | tr -cd '0-9')
@@ -98,6 +119,95 @@ jobs:
           SHARDS=$(seq -s, 0 $((N-1)))
           echo "shards=[$SHARDS]" >> "$GITHUB_OUTPUT"
           echo "shard_count=$N" >> "$GITHUB_OUTPUT"
+
+  # The water+forest satellite patcher. It reads two objects from R2 and writes
+  # three (patched satellite, water mask, forest mask). The gate makes the
+  # decision explicit instead of letting the patcher skip the city silently.
+  satellite:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3
+
+      - name: "Gate: check the satellite and vector sources in R2"
+        id: gate
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CITY: ${{ inputs.city }}
+        run: |
+          set +e
+          node scripts/isometric-capture/gate-satellite-sources.mjs --city "$CITY" --out satellite-gate.json
+          rc=$?
+          set -e
+          echo "gate_rc=$rc" >> "$GITHUB_OUTPUT"
+          ALREADY=$(node -e "try{console.log(require('./satellite-gate.json').alreadyPatched?'true':'false')}catch(e){console.log('false')}")
+          echo "already_patched=$ALREADY" >> "$GITHUB_OUTPUT"
+          echo "### Satellite source gate: $CITY" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat satellite-gate.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the water + forest satellite patcher
+        if: steps.gate.outputs.gate_rc == '0' && inputs.patch_satellite == true && steps.gate.outputs.already_patched == 'false'
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CITY: ${{ inputs.city }}
+        run: node scripts/build_satellite_patched_v6_r2.mjs --cities "$CITY" --local-out work/satellite
+
+      - name: Extract the per-cell patched conditioning images
+        if: steps.gate.outputs.gate_rc == '0' && inputs.patch_satellite == true
+        env:
+          MODE: ${{ inputs.mode }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
+          SAT_LEVELS: ${{ inputs.sat_levels }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "manhattan" ]; then
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
+          else
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
+          fi
+          PM=""
+          if [ -f "work/satellite/$CITY-satellite-patched-v6.pmtiles" ]; then
+            PM="--pmtiles work/satellite/$CITY-satellite-patched-v6.pmtiles"
+          fi
+          node scripts/isometric-capture/extract-patched-satellite.mjs \
+            --city "$CITY" --plan plan.json $PM \
+            --levels "$SAT_LEVELS" \
+            --out satellite-patched
+
+      - name: Upload the gate result and the patched conditioning images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-tiles-${{ inputs.city }}-satellite
+          path: |
+            satellite-gate.json
+            satellite-patched/
+          retention-days: 30
+          if-no-files-found: warn
 
   capture:
     needs: plan
@@ -138,12 +248,16 @@ jobs:
           LAT: ${{ inputs.lat }}
           LON: ${{ inputs.lon }}
           CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
         run: |
           set -euo pipefail
           if [ "$MODE" = "manhattan" ]; then
-            node scripts/isometric-capture/plan-manhattan.mjs --out plan.json
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
           else
-            node scripts/isometric-capture/plan-city.mjs --city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --out plan.json
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
           fi
           ARGS=(--plan plan.json --out out)
           if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
@@ -181,12 +295,16 @@ jobs:
           LAT: ${{ inputs.lat }}
           LON: ${{ inputs.lon }}
           CELLS: ${{ inputs.cells }}
+          CAMERAS: ${{ inputs.cameras }}
+          BBOX: ${{ inputs.bbox }}
         run: |
           set -euo pipefail
           if [ "$MODE" = "manhattan" ]; then
-            node scripts/isometric-capture/plan-manhattan.mjs --out plan.json
+            node scripts/isometric-capture/plan-manhattan.mjs --cameras "$CAMERAS" --out plan.json
           else
-            node scripts/isometric-capture/plan-city.mjs --city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --out plan.json
+            PARGS=(--city "$CITY" --lat "$LAT" --lon "$LON" --cells "$CELLS" --cameras "$CAMERAS" --out plan.json)
+            if [ -n "$BBOX" ]; then PARGS+=(--bbox "$BBOX"); fi
+            node scripts/isometric-capture/plan-city.mjs "${PARGS[@]}"
           fi
 
       - name: Download every shard

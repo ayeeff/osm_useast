@@ -129,6 +129,9 @@ on:
 
 permissions:
   contents: read
+  # the merge job pulls shard artifacts from earlier runs with the gh CLI,
+  # which reads the artifacts API and needs its own scope
+  actions: read
 
 concurrency:
   group: capture-base-tiles-${{ inputs.mode }}-${{ inputs.city }}
@@ -335,9 +338,9 @@ jobs:
           if-no-files-found: warn
 
   merge:
-    needs: capture
+    needs: [plan, capture]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -379,13 +382,41 @@ jobs:
         if: inputs.merge_run_ids != ''
         env:
           MERGE_RUN_IDS: ${{ inputs.merge_run_ids }}
+          GH_TOKEN: ${{ github.token }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+          LOCAL_SHARDS: ${{ needs.plan.outputs.shards }}
+          CITY: ${{ inputs.city }}
         run: |
           set -euo pipefail
+          # Pull only the shards this run did NOT capture itself. Pulling a
+          # shard that this run also produced writes two copies of the same
+          # tile into the merged tree and the audit counts it twice.
+          LOCAL=$(echo "$LOCAL_SHARDS" | tr -cd '0-9,')
+          echo "this run captured shards: $LOCAL"
           for RUN in $(echo "$MERGE_RUN_IDS" | tr ',' ' '); do
             [ -z "$RUN" ] && continue
-            echo "pulling shard artifacts from run $RUN"
-            gh run download "$RUN" --repo "$GITHUB_REPOSITORY" \
-              --pattern "base-tiles-${{ inputs.city }}-shard-*" --dir merged
+            echo "waiting for run $RUN to finish"
+            for attempt in $(seq 1 60); do
+              STATUS=$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null || echo unknown)
+              [ "$STATUS" = "completed" ] && break
+              sleep 20
+            done
+            echo "pulling shard artifacts from run $RUN (status=$STATUS)"
+            for i in $(seq 0 $((SHARD_COUNT - 1))); do
+              if echo "$LOCAL" | tr ',' '\n' | grep -qx "$i"; then
+                echo "  shard $i was captured here, skipping"
+                continue
+              fi
+              ATT="base-tiles-$CITY-shard-$i"
+              for attempt in 1 2 3; do
+                if gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --pattern "$ATT" --dir merged; then
+                  echo "  got $ATT"
+                  break
+                fi
+                echo "  attempt $attempt: $ATT not available yet"
+                sleep 20
+              done
+            done
           done
 
       - name: Merge and audit

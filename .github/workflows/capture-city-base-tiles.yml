@@ -23,6 +23,45 @@ name: Capture city base tiles
 #   manifest.json
 
 on:
+  # The city sweep (capture-city-3d-sweep.yml) calls this workflow once per
+  # city, so the capture logic exists in exactly one place.
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: "cbd"
+      city:
+        type: string
+        default: "manhattan"
+      lat:
+        type: string
+        default: "40.71"
+      lon:
+        type: string
+        default: "-74.01"
+      cells:
+        type: string
+        default: "2"
+      cameras:
+        type: string
+        default: "both"
+      bbox:
+        type: string
+        default: ""
+      sat_levels:
+        type: string
+        default: "14"
+      shards:
+        type: string
+        default: "6"
+      no_sat:
+        type: boolean
+        default: false
+      patch_satellite:
+        type: boolean
+        default: true
+    secrets:
+      inherit
   workflow_dispatch:
     inputs:
       mode:

@@ -1,0 +1,120 @@
+name: City 3D base-tile sweep
+
+# For every city that has a satellite archive, runs the full 3D base-tile capture
+# (native z14 + their z15 children, isometric camera) and the water + forest
+# satellite patching, on GitHub Actions runners.
+#
+# The scope of a city is its own satellite archive's z14 tile set -- the area it has
+# imagery for. That footprint is in scripts/satellite-city-scopes.json, derived by
+# enumerating each archive's directory.
+#
+# Each city is captured by the same workflow this one calls, so the capture logic
+# exists in exactly one place: .github/workflows/capture-city-base-tiles.yml.
+#
+# Cost: one render per tile. The full 167-city sweep is ~1.42M renders, which is a
+# multi-week job at the 20-concurrent-job limit. Use --cities to work through them
+# in batches, or --scope block --cols/--rows for a uniform smaller window.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Comma-separated city slugs; empty = every city with a z14 satellite footprint"
+        required: false
+        default: ""
+      scope:
+        description: "archive (the city own satellite footprint) | block (cols x rows around the centre)"
+        required: false
+        default: "archive"
+      cols:
+        description: "Block width in native z14 cells (scope=block only)"
+        required: false
+        default: "26"
+      rows:
+        description: "Block height in native z14 cells (scope=block only)"
+        required: false
+        default: "28"
+      shards:
+        description: "Parallel shard count per city"
+        required: false
+        default: "20"
+      limit:
+        description: "Cap the number of cities in this dispatch"
+        required: false
+        default: "0"
+      max_parallel_cities:
+        description: "How many cities to capture at once"
+        required: false
+        default: "1"
+      patch_satellite:
+        description: "Run the water+forest satellite patcher for each city"
+        type: boolean
+        required: false
+        default: true
+      no_sat:
+        description: "Vector-only renders (skip ESRI satellite + terrarium DEM)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: city-3d-sweep-${{ inputs.scope }}-${{ inputs.cities }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      cities_json: ${{ steps.plan.outputs.cities_json }}
+      has_cities: ${{ steps.plan.outputs.has_cities }}
+      totals: ${{ steps.plan.outputs.totals }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build the city matrix
+        id: plan
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/plan-sweep.mjs \
+            --cities "${{ inputs.cities }}" \
+            --scope "${{ inputs.scope }}" \
+            --cols "${{ inputs.cols }}" \
+            --rows "${{ inputs.rows }}" \
+            --limit "${{ inputs.limit }}" \
+            --out sweep.json
+          CITIES=$(node -e "console.log(JSON.stringify(require('./sweep.json').cities))")
+          echo "cities_json=$CITIES" >> "$GITHUB_OUTPUT"
+          HAS=$(node -e "console.log(require('./sweep.json').cities.length > 0)")
+          echo "has_cities=$HAS" >> "$GITHUB_OUTPUT"
+          TOTALS=$(node -e "console.log(JSON.stringify(require('./sweep.json').totals))")
+          echo "totals=$TOTALS" >> "$GITHUB_OUTPUT"
+          echo "$TOTALS" >> "$GITHUB_STEP_SUMMARY"
+
+  capture:
+    needs: plan
+    if: needs.plan.outputs.has_cities == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel_cities || '1') }}
+      matrix:
+        city: ${{ fromJSON(needs.plan.outputs.cities_json) }}
+    uses: ayeeff/osm_useast/.github/workflows/capture-city-base-tiles.yml
+    with:
+      mode: cbd
+      city: ${{ matrix.city.slug }}
+      lat: ${{ matrix.city.lat }}
+      lon: ${{ matrix.city.lng }}
+      bbox: ${{ matrix.city.bbox }}
+      cameras: iso3d
+      shards: ${{ inputs.shards }}
+      patch_satellite: ${{ inputs.patch_satellite }}
+      no_sat: ${{ inputs.no_sat }}
+    secrets: inherit

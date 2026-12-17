@@ -340,7 +340,7 @@ jobs:
   merge:
     needs: [plan, capture]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -393,30 +393,37 @@ jobs:
           # tile into the merged tree and the audit counts it twice.
           LOCAL=$(echo "$LOCAL_SHARDS" | tr -cd '0-9,')
           echo "this run captured shards: $LOCAL"
+          mkdir -p merged/zips
           for RUN in $(echo "$MERGE_RUN_IDS" | tr ',' ' '); do
             [ -z "$RUN" ] && continue
             echo "waiting for run $RUN to finish"
-            for attempt in $(seq 1 60); do
+            for attempt in $(seq 1 90); do
               STATUS=$(gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null || echo unknown)
               [ "$STATUS" = "completed" ] && break
               sleep 20
             done
-            echo "pulling shard artifacts from run $RUN (status=$STATUS)"
-            for i in $(seq 0 $((SHARD_COUNT - 1))); do
-              if echo "$LOCAL" | tr ',' '\n' | grep -qx "$i"; then
-                echo "  shard $i was captured here, skipping"
+            echo "listing artifacts of run $RUN (status=$STATUS)"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/artifacts?per_page=100" --paginate \
+              --jq '.artifacts[] | [.id, .name] | @tsv' > "merged/zips/run-$RUN.tsv"
+            # Download the shards in parallel: 20 sequential 25 MB pulls do not
+            # fit inside the merge job budget, 8 parallel ones do.
+            while IFS=$'\t' read -r ID NAME; do
+              [ -z "${NAME:-}" ] && continue
+              SHARD=${NAME##*-}
+              if echo "$LOCAL" | tr ',' '\n' | grep -qx "$SHARD"; then
+                echo "  $NAME was captured here, skipping"
                 continue
               fi
-              ATT="base-tiles-$CITY-shard-$i"
-              for attempt in 1 2 3; do
-                if gh run download "$RUN" --repo "$GITHUB_REPOSITORY" --pattern "$ATT" --dir merged; then
-                  echo "  got $ATT"
-                  break
-                fi
-                echo "  attempt $attempt: $ATT not available yet"
-                sleep 20
-              done
-            done
+              echo "  downloading $NAME"
+              (
+                curl -sL --retry 3 --retry-delay 5 -H "Authorization: Bearer $GH_TOKEN" \
+                  -o "merged/zips/$NAME.zip" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$ID/zip"
+                unzip -q -o "merged/zips/$NAME.zip" -d "merged/$NAME"
+              ) &
+              while [ "$(jobs -rp | wc -l)" -ge 8 ]; do wait -n; done
+            done < "merged/zips/run-$RUN.tsv"
+            wait
           done
 
       - name: Merge and audit

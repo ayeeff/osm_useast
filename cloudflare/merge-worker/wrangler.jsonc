@@ -1,0 +1,37 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "osm-base-tiles-merger",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "r2_buckets": [
+    {
+      "binding": "GLOBE",
+      "bucket_name": "globe"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SHARD_TRACKER",
+        "class_name": "ShardTracker"
+      },
+      {
+        "name": "MERGE_CONTAINER",
+        "class_name": "MergeContainer"
+      }
+    ]
+  },
+  "containers": [
+    {
+      "class_name": "MergeContainer",
+      "image": "./Dockerfile",
+      "max_instances": 4
+    }
+  ],
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ShardTracker", "MergeContainer"]
+    }
+  ]
+}

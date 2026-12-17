@@ -298,15 +298,9 @@ jobs:
       - name: Install capture dependencies
         run: |
           set -euo pipefail
-          npm install --no-save --no-audit --no-fund playwright@latest sharp@0.33.5
-          npx playwright install --with-deps chromium
-
-      - name: Build the isometric renderer
-        working-directory: scripts/isometric-render
-        run: |
-          set -euo pipefail
-          npm install --no-audit --no-fund
-          npm run build
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgl1-mesa-dri libegl1 libgles2
+          npm install --no-save --no-audit --no-fund @maplibre/maplibre-gl-native sharp@0.33.5 @aws-sdk/client-s3
 
       - name: Capture shard ${{ matrix.shard }}
         env:
@@ -331,7 +325,27 @@ jobs:
           fi
           ARGS=(--plan plan.json --out out)
           if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
-          node scripts/isometric-capture/capture-base-tiles.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
+          xvfb-run -a -s "-screen 0 1024x1024x24" node scripts/isometric-capture/capture-base-tiles-native.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
+
+      - name: Upload shard ${{ matrix.shard }} directly to R2
+        if: always() && secrets.R2_ACCESS_KEY_ID != ''
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          MERGE_WEBHOOK_URL: ${{ vars.MERGE_WEBHOOK_URL }}
+          MERGE_WEBHOOK_TOKEN: ${{ secrets.MERGE_WEBHOOK_TOKEN }}
+          CITY: ${{ inputs.city }}
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan.outputs.shard_count }}
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/upload-shard-r2.mjs \
+            --city "$CITY" \
+            --run-id "${{ github.run_id }}" \
+            --shard "$SHARD" \
+            --shards "$SHARD_COUNT" \
+            --in out
 
       - name: Upload shard ${{ matrix.shard }}
         if: always()

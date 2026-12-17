@@ -106,7 +106,7 @@ jobs:
       max-parallel: ${{ fromJSON(inputs.max_parallel_cities || '1') }}
       matrix:
         city: ${{ fromJSON(needs.plan.outputs.cities_json) }}
-    uses: ayeeff/osm_useast/.github/workflows/capture-city-base-tiles.yml
+    uses: ayeeff/osm_useast/.github/workflows/capture-city-base-tiles.yml@master
     with:
       mode: cbd
       city: ${{ matrix.city.slug }}

@@ -156,7 +156,7 @@ jobs:
     outputs:
       cities_json: ${{ steps.plan.outputs.cities_json }}
       has_cities: ${{ steps.plan.outputs.has_cities }}
-      estimate: ${{ steps.plan.outputs.estimate }}
+      estimate: ${{ steps.estimate.outputs.estimate }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

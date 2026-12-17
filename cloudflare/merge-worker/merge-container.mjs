@@ -25,6 +25,7 @@ async function listAll(prefix) {
 }
 
 async function mergeRun({ city, runId }) {
+  if (!city || !runId) throw new Error("city and runId are required");
   const srcPrefix = `tmp/base-tiles/${city}/${runId}/`;
   const dstPrefix = `data/base-tiles/${city}/`;
   const keys = await listAll(srcPrefix);
@@ -52,9 +53,9 @@ async function mergeRun({ city, runId }) {
       copied++;
     }
   };
-  await Promise.all(Array.from({ length: 16 }, () => copyWorker()));
+  await Promise.all(Array.from({ length: Math.min(16, Math.max(1, pngs.length)) }, () => copyWorker()));
 
-  const summary = { city, runId, tiles: copied, blanks, mergedAt: new Date().toISOString() };
+  const summary = { city, runId, tiles: copied, audits: audits.length, blanks, mergedAt: new Date().toISOString() };
   await s3.send(new PutObjectCommand({
     Bucket: BUCKET,
     Key: `${dstPrefix}merge-summary.json`,
@@ -65,6 +66,11 @@ async function mergeRun({ city, runId }) {
 }
 
 http.createServer(async (req, res) => {
+  if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
   if (req.method === "POST" && req.url === "/merge") {
     let raw = "";
     for await (const c of req) raw += c;
@@ -78,6 +84,6 @@ http.createServer(async (req, res) => {
     }
     return;
   }
-  res.writeHead(200);
-  res.end("ok");
+  res.writeHead(404, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: "not found" }));
 }).listen(8080, () => console.log("MergeContainer listening on :8080"));

@@ -31,6 +31,9 @@ if (!Number.isFinite(SHARD) || !Number.isFinite(SHARDS) || SHARDS < 1) {
 }
 const OUT = path.resolve(arg("out", path.join(REPO_ROOT, "out")));
 const NO_SAT = argv.includes("--no-sat") || String(process.env.NO_SAT ?? "").toLowerCase() === "true";
+// Sharp box-line 3D style: flat building faces + a building-mask second render
+// whose silhouette/roofline edges become 1px ink outlines on the final tile.
+const BOXLINE = argv.includes("--boxline") || ["1", "true"].includes(String(process.env.BOXLINE ?? "").toLowerCase());
 const LIMIT = parseInt(arg("limit", "0"), 10);
 
 const plan = JSON.parse(fs.readFileSync(PLAN_PATH, "utf8"));
@@ -154,130 +157,16 @@ function installCanvasShim() {
 installCanvasShim();
 
 const importRenderer = (file) => import(pathToFileURL(path.join(RENDERER_DIR, file)).href);
-const [{ registerFacadeTextures }, { registerSurfaceTextures }, { buildOpenMapTilesStyleLayers }] =
+
+const { unpremultiplyInPlace, applySimcityPassNode, applyBoxlinePass } = await import(
+  pathToFileURL(path.join(HERE, "tile-passes.mjs")).href
+);
+const [{ registerFacadeTextures }, { registerSurfaceTextures }, { buildOpenMapTilesStyleLayers, buildOpenMapTilesBoxMaskLayers }] =
   await Promise.all([
     importRenderer("facadeTextures.js"),
     importRenderer("surfaceTextures.js"),
     importRenderer("isoStyle.js"),
   ]);
-
-// ---------------------------------------------------------------- simcityPass (Node)
-const BAYER_4X4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-const SUNLIT_LUTS = [1.14, 1.07, 1.0].map((scale) => {
-  const lut = new Uint8ClampedArray(256);
-  for (let v = 0; v < 256; v++) {
-    lut[v] = Math.min(250, Math.round(Math.pow(v / 255, 0.72) * 255 * scale));
-  }
-  return lut;
-});
-const clampByte = (v) => (v < 0 ? 0 : v > 255 ? 255 : v);
-
-function unpremultiplyInPlace(buf) {
-  for (let i = 0; i < buf.length; i += 4) {
-    const a = buf[i + 3];
-    if (a > 0 && a < 255) {
-      const k = 255 / a;
-      buf[i] = Math.min(255, Math.round(buf[i] * k));
-      buf[i + 1] = Math.min(255, Math.round(buf[i + 1] * k));
-      buf[i + 2] = Math.min(255, Math.round(buf[i + 2] * k));
-    }
-  }
-}
-
-function applySimcityPassNode(rgba, w, h, nightMode = false) {
-  const sw = Math.max(1, Math.floor(w / 2));
-  const sh = Math.max(1, Math.floor(h / 2));
-  const src = new Uint8ClampedArray(sw * sh * 4);
-  for (let y = 0; y < sh; y++) {
-    const sy = y * 2 * w;
-    for (let x = 0; x < sw; x++) {
-      const si = (sy + x * 2) * 4;
-      const di = (y * sw + x) * 4;
-      src[di] = rgba[si];
-      src[di + 1] = rgba[si + 1];
-      src[di + 2] = rgba[si + 2];
-      src[di + 3] = 255;
-    }
-  }
-
-  const dst = new Uint8ClampedArray(sw * sh * 4);
-  const step = 20;
-  const stride = sw * 4;
-  const [lutR, lutG, lutB] = SUNLIT_LUTS;
-
-  for (let y = 0; y < sh; y++) {
-    const bayerRow = (y & 3) * 4;
-    for (let x = 0; x < sw; x++) {
-      const p = y * stride + x * 4;
-      let r = src[p];
-      let g = src[p + 1];
-      let b = src[p + 2];
-
-      let edgeMag = 0;
-      if (x > 0 && x < sw - 1 && y > 0 && y < sh - 1) {
-        const tl = p - stride - 4, t = p - stride, tr = p - stride + 4;
-        const l = p - 4, ri = p + 4;
-        const bl = p + stride - 4, bo = p + stride, br = p + stride + 4;
-        for (let c = 0; c < 3; c++) {
-          const gx = -src[tl + c] + src[tr + c] - 2 * src[l + c] + 2 * src[ri + c] - src[bl + c] + src[br + c];
-          const gy = -src[tl + c] - 2 * src[t + c] - src[tr + c] + src[bl + c] + 2 * src[bo + c] + src[br + c];
-          const m = Math.abs(gx) + Math.abs(gy);
-          if (m > edgeMag) edgeMag = m;
-        }
-      }
-
-      if (nightMode) {
-        const isWarmLit = r > 185 && g > 155 && b < 150;
-        if (!isWarmLit) {
-          r = Math.round(r * 0.45);
-          g = Math.round(g * 0.52);
-          b = Math.round(b * 0.72 + 18);
-        }
-      } else {
-        r = lutR[r];
-        g = lutG[g];
-        b = lutB[b];
-        const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-        r = Math.min(250, clampByte(Math.round(luma + (r - luma) * 1.15)));
-        g = Math.min(250, clampByte(Math.round(luma + (g - luma) * 1.14)));
-        b = Math.min(250, clampByte(Math.round(luma + (b - luma) * 1.12)));
-      }
-
-      const threshold = (BAYER_4X4[bayerRow + (x & 3)] / 16 - 0.5) * (step * 0.72);
-      r = clampByte(Math.round((r + threshold) / step) * step);
-      g = clampByte(Math.round((g + threshold) / step) * step);
-      b = clampByte(Math.round((b + threshold) / step) * step);
-
-      if (edgeMag > 50) {
-        const strength = Math.min(1, (edgeMag - 50) / 185);
-        const shade = 1 - strength * 0.62;
-        r = Math.round(r * shade);
-        g = Math.round(g * shade * 0.98);
-        b = Math.round(b * shade * 0.94);
-      }
-
-      dst[p] = r;
-      dst[p + 1] = g;
-      dst[p + 2] = b;
-      dst[p + 3] = 255;
-    }
-  }
-
-  // Nearest-neighbor 2x upscale back to w x h
-  const out = Buffer.allocUnsafe(w * h * 4);
-  for (let y = 0; y < h; y++) {
-    const sy = Math.min(sh - 1, y >> 1) * stride;
-    for (let x = 0; x < w; x++) {
-      const si = sy + Math.min(sw - 1, x >> 1) * 4;
-      const di = (y * w + x) * 4;
-      out[di] = dst[si];
-      out[di + 1] = dst[si + 1];
-      out[di + 2] = dst[si + 2];
-      out[di + 3] = 255;
-    }
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------- map setup
 const OPENFREEMAP_TILEJSON = "https://tiles.openfreemap.org/planet";
@@ -346,12 +235,20 @@ function computeZoom(lat, viewHeightMeters, heightPx) {
   return Math.max(10, Math.min(18.5, rawZoom));
 }
 
-function buildStyle({ enableSatellite }) {
-  const styleOpts = { enableSatellite, enableTerrain: false };
-  const { baseLayers, overlayLayers } = buildOpenMapTilesStyleLayers(styleOpts);
+function buildStyle({ enableSatellite = false, boxline = false, mask = false } = {}) {
   const sources = {
     vec: { type: "vector", url: OPENFREEMAP_TILEJSON },
   };
+  if (mask) {
+    return {
+      version: 8,
+      light: { anchor: "viewport", color: "#ffffff", intensity: 0, position: [0, 90, 0] },
+      sources,
+      layers: buildOpenMapTilesBoxMaskLayers(),
+    };
+  }
+  const styleOpts = { enableSatellite, enableTerrain: false, boxline };
+  const { baseLayers, overlayLayers } = buildOpenMapTilesStyleLayers(styleOpts);
   if (enableSatellite) {
     sources.sat = { type: "raster", tiles: [ESRI_SATELLITE_TILES], tileSize: 256, maxzoom: 18 };
   }
@@ -360,7 +257,7 @@ function buildStyle({ enableSatellite }) {
     light: {
       anchor: "viewport",
       color: "#fff6e5",
-      intensity: 0.72,
+      intensity: boxline ? 0.86 : 0.72,
       position: [1.8, 125, 38],
     },
     sources,
@@ -403,52 +300,82 @@ function renderTask(nativeMap, opts, timeoutMs = 60000) {
 }
 
 // ---------------------------------------------------------------- capture
-let currentSat = null;
-const shardManifest = { shard: SHARD, shards: SHARDS, tasks: [], consoleErrors: [], startedAt: new Date().toISOString() };
+let currentStyleKey = null;
+function ensureStyle(key, opts) {
+  if (currentStyleKey === key) return;
+  map.load(buildStyle(opts));
+  // Only the simcity patterns need registered images; boxline/mask are flat.
+  if (!opts.mask && !opts.boxline) registerTexturesOnMap(map);
+  currentStyleKey = key;
+}
+
+const shardManifest = {
+  shard: SHARD, shards: SHARDS, boxline: BOXLINE,
+  tasks: [], consoleErrors: [], startedAt: new Date().toISOString(),
+};
 let done = 0;
 
 for (const t of myTasks) {
-  const enableSat = NO_SAT ? false : (t.kind === "topdown" ? Boolean(t.sat) : true);
-  if (currentSat !== enableSat) {
-    map.load(buildStyle({ enableSatellite: enableSat }));
-    registerTexturesOnMap(map);
-    currentSat = enableSat;
-  }
+  const useBoxline = BOXLINE && t.kind === "iso3d" && t.style !== "raw";
+  const enableSat = NO_SAT ? false : (useBoxline ? false : (t.kind === "topdown" ? Boolean(t.sat) : true));
+  const colorKey = useBoxline ? "boxline-color" : (enableSat ? "simcity-sat" : "simcity-nosat");
+  const colorOpts = { enableSatellite: enableSat, boxline: useBoxline, mask: false };
+  ensureStyle(colorKey, colorOpts);
 
   const zoom = t.kind === "topdown" ? t.zoom : computeZoom(t.lat, t.viewHeight, t.sizePx);
   const pitch = t.kind === "topdown" ? Math.min(60, t.pitch) : Math.max(45, Math.min(60, Math.abs(t.elevation) + 13));
   const width = t.sizePx || 1024;
   const height = t.sizePx || 1024;
+  const camOpts = {
+    zoom,
+    center: [t.lon, t.lat],
+    bearing: t.azimuth,
+    pitch,
+    width,
+    height,
+  };
 
   let ok = false;
   let lastErr = "";
   for (let attempt = 1; attempt <= 3 && !ok; attempt++) {
     try {
-      const rawBuf = await renderTask(map, {
-        zoom,
-        center: [t.lon, t.lat],
-        bearing: t.azimuth,
-        pitch,
-        width,
-        height,
-      });
+      ensureStyle(colorKey, colorOpts);
+      const rawBuf = await renderTask(map, camOpts);
       const rgba = Buffer.from(rawBuf);
       unpremultiplyInPlace(rgba);
-      const styled = t.style === "raw" ? rgba : applySimcityPassNode(rgba, width, height, false);
+
+      let styled;
+      let finalW = width;
+      let finalH = height;
+      if (useBoxline) {
+        ensureStyle("boxline-mask", { mask: true });
+        const rawMask = Buffer.from(await renderTask(map, camOpts));
+        unpremultiplyInPlace(rawMask);
+        styled = await applyBoxlinePass(rgba, rawMask, width, height);
+        finalW = Math.floor(width / 2);
+        finalH = Math.floor(height / 2);
+      } else {
+        styled = t.style === "raw" ? rgba : applySimcityPassNode(rgba, width, height, false);
+      }
 
       const tileRecs = [];
+      const kx = finalW / width;
+      const ky = finalH / height;
       for (const o of t.outputs) {
-        const [sx, sy, sw, sh] = o.src;
+        const sx = Math.round(o.src[0] * kx);
+        const sy = Math.round(o.src[1] * ky);
+        const sw = Math.max(1, Math.round(o.src[2] * kx));
+        const sh = Math.max(1, Math.round(o.src[3] * ky));
         const dest = path.join(OUT, o.file);
         fs.mkdirSync(path.dirname(dest), { recursive: true });
-        await sharp(styled, { raw: { width, height, channels: 4 } })
+        await sharp(styled, { raw: { width: finalW, height: finalH, channels: 4 } })
           .extract({ left: sx, top: sy, width: sw, height: sh })
           .resize(512, 512, { kernel: sharp.kernel.nearest })
           .png()
           .toFile(dest);
-        const cx = Math.min(width - 1, sx + Math.floor(sw / 2));
-        const cy = Math.min(height - 1, sy + Math.floor(sh / 2));
-        const cp = (cy * width + cx) * 4;
+        const cx = Math.min(finalW - 1, sx + Math.floor(sw / 2));
+        const cy = Math.min(finalH - 1, sy + Math.floor(sh / 2));
+        const cp = (cy * finalW + cx) * 4;
         tileRecs.push({
           z: o.z, x: o.x, y: o.y, file: o.file,
           centrePixel: [styled[cp], styled[cp + 1], styled[cp + 2]],
@@ -458,6 +385,7 @@ for (const t of myTasks) {
       shardManifest.tasks.push({
         id: t.id, kind: t.kind, z: t.z, x: t.x, y: t.y,
         lat: t.lat, lon: t.lon,
+        style: useBoxline ? "boxline" : (t.style || "simcity"),
         bytes: styled.length,
         tiles: tileRecs,
       });

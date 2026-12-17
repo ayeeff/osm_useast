@@ -76,7 +76,42 @@ function roofPatternExpression(heightExpr) {
   return ["case", ["<", heightExpr, 22], lowRoofs, ["<", heightExpr, 55], midRoofs, highRoofs];
 }
 
-function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr) {
+function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr, boxline = false) {
+  if (boxline) {
+    // Flat, high-contrast prism: mid-tone walls + bright roof cap, no window
+    // patterns. Combined with the mask-pass ink outlines this reads as a clean
+    // box for AI conditioning.
+    return [
+      {
+        id: "buildings-3d-walls",
+        type: "fill-extrusion",
+        source: "vec",
+        "source-layer": sourceLayer,
+        minzoom: 11,
+        paint: {
+          "fill-extrusion-height": hExpr,
+          "fill-extrusion-base": minHeightExpr,
+          "fill-extrusion-color": "#93897a",
+          "fill-extrusion-vertical-gradient": true,
+          "fill-extrusion-opacity": 1.0,
+        },
+      },
+      {
+        id: "buildings-3d-roofs",
+        type: "fill-extrusion",
+        source: "vec",
+        "source-layer": sourceLayer,
+        minzoom: 11,
+        paint: {
+          "fill-extrusion-height": ["+", hExpr, 0.35],
+          "fill-extrusion-base": ["max", 0, ["-", hExpr, 0.8]],
+          "fill-extrusion-color": "#f6f0e2",
+          "fill-extrusion-vertical-gradient": false,
+          "fill-extrusion-opacity": 1.0,
+        },
+      },
+    ];
+  }
   return [
     {
       id: "buildings-shadow",
@@ -121,7 +156,7 @@ function buildBuildingLayers(sourceLayer, hExpr, minHeightExpr) {
   ];
 }
 
-function buildRoadLayers(sourceLayer, isProtomaps, hasSatellite = false) {
+function buildRoadLayers(sourceLayer, isProtomaps, hasSatellite = false, boxline = false) {
   const majorFilter = isProtomaps
     ? ["in", ["get", "kind"], ["literal", ["highway", "major_road"]]]
     : ["in", ["get", "class"], ["literal", ["motorway", "trunk", "primary", "secondary"]]];
@@ -129,7 +164,7 @@ function buildRoadLayers(sourceLayer, isProtomaps, hasSatellite = false) {
     ? ["in", ["get", "kind"], ["literal", ["highway", "major_road", "medium_road", "minor_road", "path"]]]
     : ["in", ["get", "class"], ["literal", ["motorway", "trunk", "primary", "secondary", "tertiary", "minor", "service", "path"]]];
   const kindKey = isProtomaps ? "kind" : "class";
-  const roadOpacity = hasSatellite ? 0.72 : 1.0;
+  const roadOpacity = boxline ? 1.0 : hasSatellite ? 0.72 : 1.0;
 
   return [
     {
@@ -304,8 +339,47 @@ export function buildProtomapsStyleLayers(options = {}) {
   };
 }
 
+// Building-only flat colour mask for the box-line ink pass.
+// background = 0, walls = 154, roofs = 255 so a local range threshold cleanly
+// separates silhouette (bg/wall) and roofline (wall/roof) edges.
+export function buildOpenMapTilesBoxMaskLayers() {
+  const hExpr = ["coalesce", ["get", "render_height"], ["get", "height"], 12];
+  const minHExpr = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0];
+  return [
+    { id: "mask-bg", type: "background", paint: { "background-color": "#000000" } },
+    {
+      id: "mask-walls",
+      type: "fill-extrusion",
+      source: "vec",
+      "source-layer": "building",
+      minzoom: 11,
+      paint: {
+        "fill-extrusion-height": hExpr,
+        "fill-extrusion-base": minHExpr,
+        "fill-extrusion-color": "#9a9a9a",
+        "fill-extrusion-vertical-gradient": false,
+        "fill-extrusion-opacity": 1.0,
+      },
+    },
+    {
+      id: "mask-roofs",
+      type: "fill-extrusion",
+      source: "vec",
+      "source-layer": "building",
+      minzoom: 11,
+      paint: {
+        "fill-extrusion-height": ["+", hExpr, 0.35],
+        "fill-extrusion-base": ["max", 0, ["-", hExpr, 0.8]],
+        "fill-extrusion-color": "#ffffff",
+        "fill-extrusion-vertical-gradient": false,
+        "fill-extrusion-opacity": 1.0,
+      },
+    },
+  ];
+}
+
 export function buildOpenMapTilesStyleLayers(options = {}) {
-  const { enableSatellite = true, enableTerrain = true } = options;
+  const { enableSatellite = true, enableTerrain = true, boxline = false } = options;
   const hExpr = ["coalesce", ["get", "render_height"], ["get", "height"], 12];
   const minHExpr = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0];
   const parkOpacity = enableSatellite ? 0.45 : 0.92;
@@ -320,15 +394,25 @@ export function buildOpenMapTilesStyleLayers(options = {}) {
         source: "vec",
         "source-layer": "landcover",
         filter: ["in", ["get", "class"], ["literal", ["wood", "grass", "wetland"]]],
-        paint: {
-          "fill-pattern": [
-            "match", ["get", "class"],
-            "wood", "surface-trees-dense",
-            "grass", "surface-grass-light",
-            "surface-park-lawn",
-          ],
-          "fill-opacity": parkOpacity,
-        },
+        paint: boxline
+          ? {
+              "fill-color": [
+                "match", ["get", "class"],
+                "wood", "#7f9462",
+                "wetland", "#8b9d95",
+                "#a4b285",
+              ],
+              "fill-opacity": 1.0,
+            }
+          : {
+              "fill-pattern": [
+                "match", ["get", "class"],
+                "wood", "surface-trees-dense",
+                "grass", "surface-grass-light",
+                "surface-park-lawn",
+              ],
+              "fill-opacity": parkOpacity,
+            },
       },
       {
         id: "landuse-park",
@@ -336,35 +420,49 @@ export function buildOpenMapTilesStyleLayers(options = {}) {
         source: "vec",
         "source-layer": "landuse",
         filter: ["in", ["get", "class"], ["literal", ["park", "cemetery", "stadium", "pitch", "playground"]]],
-        paint: {
-          "fill-pattern": [
-            "match", ["get", "class"],
-            "pitch", "surface-grass-light",
-            "stadium", "surface-grass-light",
-            "surface-park-lawn",
-          ],
-          "fill-opacity": parkOpacity,
-        },
+        paint: boxline
+          ? {
+              "fill-color": [
+                "match", ["get", "class"],
+                "pitch", "#a4b285",
+                "stadium", "#a4b285",
+                "#adba90",
+              ],
+              "fill-opacity": 1.0,
+            }
+          : {
+              "fill-pattern": [
+                "match", ["get", "class"],
+                "pitch", "surface-grass-light",
+                "stadium", "surface-grass-light",
+                "surface-park-lawn",
+              ],
+              "fill-opacity": parkOpacity,
+            },
       },
       {
         id: "park",
         type: "fill",
         source: "vec",
         "source-layer": "park",
-        paint: { "fill-pattern": "surface-park-lawn", "fill-opacity": parkOpacity },
+        paint: boxline
+          ? { "fill-color": "#adba90", "fill-opacity": 1.0 }
+          : { "fill-pattern": "surface-park-lawn", "fill-opacity": parkOpacity },
       },
       {
         id: "water",
         type: "fill",
         source: "vec",
         "source-layer": "water",
-        paint: {
-          "fill-pattern": "surface-water-pixel",
-          "fill-opacity": enableSatellite ? 0.85 : 1.0,
-        },
+        paint: boxline
+          ? { "fill-color": "#86a3b3", "fill-opacity": 1.0 }
+          : {
+              "fill-pattern": "surface-water-pixel",
+              "fill-opacity": enableSatellite ? 0.85 : 1.0,
+            },
       },
-      { id: "waterway", type: "line", source: "vec", "source-layer": "waterway", paint: { "line-color": "#265363", "line-width": 2.5 } },
-      ...buildRoadLayers("transportation", false, enableSatellite),
+      { id: "waterway", type: "line", source: "vec", "source-layer": "waterway", paint: { "line-color": "#4c6b78", "line-width": 2.5 } },
+      ...buildRoadLayers("transportation", false, enableSatellite, boxline),
       {
         id: "trees-3d-canopy",
         type: "fill-extrusion",
@@ -372,15 +470,23 @@ export function buildOpenMapTilesStyleLayers(options = {}) {
         "source-layer": "landcover",
         minzoom: 12,
         filter: ["==", ["get", "class"], "wood"],
-        paint: {
-          "fill-extrusion-height": 8.5,
-          "fill-extrusion-base": 0,
-          "fill-extrusion-pattern": "surface-trees-dense",
-          "fill-extrusion-vertical-gradient": true,
-          "fill-extrusion-opacity": 0.96,
-        },
+        paint: boxline
+          ? {
+              "fill-extrusion-height": 6.5,
+              "fill-extrusion-base": 0,
+              "fill-extrusion-color": "#6f8654",
+              "fill-extrusion-vertical-gradient": true,
+              "fill-extrusion-opacity": 1.0,
+            }
+          : {
+              "fill-extrusion-height": 8.5,
+              "fill-extrusion-base": 0,
+              "fill-extrusion-pattern": "surface-trees-dense",
+              "fill-extrusion-vertical-gradient": true,
+              "fill-extrusion-opacity": 0.96,
+            },
       },
-      ...buildBuildingLayers("building", hExpr, minHExpr),
+      ...buildBuildingLayers("building", hExpr, minHExpr, boxline),
     ],
   };
 }

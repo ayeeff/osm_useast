@@ -60,6 +60,11 @@ on:
       patch_satellite:
         type: boolean
         default: true
+      boxline:
+        description: "Sharp box-line 3D building style (flat faces + mask-derived ink outlines)"
+        type: boolean
+        required: false
+        default: true
     # Named secrets this workflow needs. The caller passes them with
     # `secrets: inherit`; `inherit` is only valid on the CALLING job, not
     # under on.workflow_call, where GitHub rejects the whole workflow.
@@ -123,6 +128,11 @@ on:
         default: false
       patch_satellite:
         description: "Run the water+forest satellite patcher for this city (only if the R2 sources exist)"
+        type: boolean
+        required: false
+        default: true
+      boxline:
+        description: "Sharp box-line 3D building style (flat faces + mask-derived ink outlines)"
         type: boolean
         required: false
         default: true
@@ -315,6 +325,7 @@ jobs:
           CELLS: ${{ inputs.cells }}
           CAMERAS: ${{ inputs.cameras }}
           BBOX: ${{ inputs.bbox }}
+          BOXLINE: ${{ inputs.boxline }}
         run: |
           set -euo pipefail
           if [ "$MODE" = "manhattan" ]; then
@@ -326,6 +337,7 @@ jobs:
           fi
           ARGS=(--plan plan.json --out out)
           if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
+          if [ "$BOXLINE" = "true" ]; then ARGS+=(--boxline); fi
           xvfb-run -a -s "-screen 0 1024x1024x24" node scripts/isometric-capture/capture-base-tiles-native.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
 
       - name: Upload shard ${{ matrix.shard }} directly to R2

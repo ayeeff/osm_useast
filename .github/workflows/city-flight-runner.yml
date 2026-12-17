@@ -131,7 +131,16 @@ on:
         required: false
         default: false
         type: boolean
-    secrets: inherit
+    # Named secrets this workflow needs. The caller passes them with
+    # "secrets: inherit"; "inherit" is only valid on the CALLING job, not
+    # under on.workflow_call, where GitHub rejects the whole workflow.
+    secrets:
+      CF_ACCOUNT_ID:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
 
 permissions:
   contents: read
@@ -215,7 +224,16 @@ jobs:
       cameras: ${{ inputs.cameras }}
       shards: ${{ inputs.shards }}
       patch_satellite: ${{ inputs.patch_satellite }}
-    secrets: inherit
+    # Named secrets this workflow needs. The caller passes them with
+    # "secrets: inherit"; "inherit" is only valid on the CALLING job, not
+    # under on.workflow_call, where GitHub rejects the whole workflow.
+    secrets:
+      CF_ACCOUNT_ID:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
 
   preflight:
     needs: [plan, fly]
@@ -229,4 +247,13 @@ jobs:
     with:
       city: ${{ matrix.city.slug }}
       limit: ${{ inputs.preflight_limit }}
-    secrets: inherit
+    # Named secrets this workflow needs. The caller passes them with
+    # "secrets: inherit"; "inherit" is only valid on the CALLING job, not
+    # under on.workflow_call, where GitHub rejects the whole workflow.
+    secrets:
+      CF_ACCOUNT_ID:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true

@@ -214,6 +214,28 @@ pixel-art pass. The camera in this repo does not reproduce it.
 A full sweep of that many tiles does not fit a free-tier week. It has to be
 chunked and opted into city by city, never dispatched wholesale.
 
+### The flight runner
+
+`city-flight-runner.yml` is the one entry point for a flight over the cities of
+this region: the 3D capture, the forest + water archive patch, then the
+stage-1 preflight, per city.
+
+**A flight does not start by itself.** The `plan` job prints the number of
+renders and the wall-clock estimate and stops. Flying needs `confirm=true`,
+because a whole region is tens of thousands of renderer invocations and the
+runners are a shared, free-tier resource.
+
+```powershell
+# what a flight would cost, locally
+node scripts\isometric-capture\plan-sweep.mjs --out sweep.json
+node scripts\isometric-capture\estimate-flight.mjs --sweep sweep.json --cameras iso3d --runners 20
+```
+
+The render time is an input, not a constant. The optimistic bound is the local
+Chrome+GPU median for the iso3d camera (3.647 s). The realistic bound uses a
+CI runner, which has no GPU and falls back to software WebGL. No capture run
+has completed on CI yet, so the CI figure is an estimate, not a measurement.
+
 ## Rules
 
 1. **One bucket.** `globe`. Never `globe-preview`.

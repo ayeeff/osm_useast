@@ -1,0 +1,232 @@
+name: City flight runner (3D capture + forest/water patch + preflight)
+
+# The one entry point for a flight over the cities of this region.
+#
+# A flight is three stages per city, in order:
+#   1. the 3D base-tile capture (native z14 + their z15 children) and the
+#      forest + water archive patch, through capture-city-base-tiles.yml
+#   2. the stage-1 preflight gates, through preflight-satellite-patch.yml
+#   3. nothing else. The paid render is a separate stage and is never
+#      dispatched from here.
+#
+# The flight does NOT start by itself. The plan job prints the number of
+# renders and the wall-clock estimate and stops. Flying needs confirm=true,
+# because a whole region is tens of thousands of renderer invocations and
+# the runners are a shared, free-tier resource.
+#
+# The scope of a city is its own satellite archive z14 tile set, not its
+# bbox rectangle: the city is a ragged shape inside a square, and a cell
+# with no imagery fails the extraction step.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Comma-separated city slugs; empty = every city in this region with a satellite archive"
+        required: false
+        default: ""
+        type: string
+      scope:
+        description: "archive (the city own satellite footprint) | block (cols x rows around the centre)"
+        required: false
+        default: "archive"
+        type: string
+      cols:
+        description: "Block width in native z14 cells (scope=block only)"
+        required: false
+        default: "26"
+        type: string
+      rows:
+        description: "Block height in native z14 cells (scope=block only)"
+        required: false
+        default: "28"
+        type: string
+      limit:
+        description: "Cap the number of cities in this flight"
+        required: false
+        default: "0"
+        type: string
+      cameras:
+        description: "iso3d (3D z14 + z15) | both | topdown"
+        required: false
+        default: "iso3d"
+        type: string
+      shards:
+        description: "Parallel shard count per city"
+        required: false
+        default: "20"
+        type: string
+      max_parallel_cities:
+        description: "How many cities to fly at once"
+        required: false
+        default: "1"
+        type: string
+      preflight_limit:
+        description: "Cap the cells per city in the preflight stage (0 = all)"
+        required: false
+        default: "0"
+        type: string
+      render_seconds:
+        description: "Assumed seconds per render on a CI runner, for the estimate"
+        required: false
+        default: "8"
+        type: string
+      patch_satellite:
+        description: "Run the forest + water archive patch for each city"
+        required: false
+        default: true
+        type: boolean
+      confirm:
+        description: "Fly it. Without this the plan job only prints the estimate"
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      cities:
+        required: false
+        default: ""
+        type: string
+      scope:
+        required: false
+        default: "archive"
+        type: string
+      cols:
+        required: false
+        default: "26"
+        type: string
+      rows:
+        required: false
+        default: "28"
+        type: string
+      limit:
+        required: false
+        default: "0"
+        type: string
+      cameras:
+        required: false
+        default: "iso3d"
+        type: string
+      shards:
+        required: false
+        default: "20"
+        type: string
+      max_parallel_cities:
+        required: false
+        default: "1"
+        type: string
+      preflight_limit:
+        required: false
+        default: "0"
+        type: string
+      render_seconds:
+        required: false
+        default: "8"
+        type: string
+      patch_satellite:
+        required: false
+        default: true
+        type: boolean
+      confirm:
+        required: false
+        default: false
+        type: boolean
+    secrets: inherit
+
+permissions:
+  contents: read
+
+concurrency:
+  group: city-flight-${{ inputs.scope }}-${{ inputs.cities }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      cities_json: ${{ steps.plan.outputs.cities_json }}
+      has_cities: ${{ steps.plan.outputs.has_cities }}
+      estimate: ${{ steps.plan.outputs.estimate }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the city matrix
+        id: plan
+        env:
+          IN_CITIES: ${{ inputs.cities }}
+          IN_SCOPE: ${{ inputs.scope }}
+          IN_COLS: ${{ inputs.cols }}
+          IN_ROWS: ${{ inputs.rows }}
+          IN_LIMIT: ${{ inputs.limit }}
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/plan-sweep.mjs \
+            --cities "$IN_CITIES" \
+            --scope "$IN_SCOPE" \
+            --cols "$IN_COLS" \
+            --rows "$IN_ROWS" \
+            --limit "$IN_LIMIT" \
+            --out sweep.json
+          CITIES=$(node -e "console.log(JSON.stringify(require('./sweep.json').cities))")
+          echo "cities_json=$CITIES" >> "$GITHUB_OUTPUT"
+          HAS=$(node -e "console.log(require('./sweep.json').cities.length > 0)")
+          echo "has_cities=$HAS" >> "$GITHUB_OUTPUT"
+
+      - name: Estimate the flight
+        id: estimate
+        env:
+          IN_CAMERAS: ${{ inputs.cameras }}
+          IN_RENDER_SECONDS: ${{ inputs.render_seconds }}
+        run: |
+          set -euo pipefail
+          node scripts/isometric-capture/estimate-flight.mjs \
+            --sweep sweep.json \
+            --cameras "$IN_CAMERAS" \
+            --render-seconds "$IN_RENDER_SECONDS" \
+            --out estimate.json
+          EST=$(node -e "console.log(JSON.stringify(require('./estimate.json')))")
+          echo "estimate=$EST" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Flight estimate"
+            echo ""
+            echo "```"
+            node scripts/isometric-capture/estimate-flight.mjs --sweep sweep.json --cameras "$IN_CAMERAS" --render-seconds "$IN_RENDER_SECONDS"
+            echo "```"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  fly:
+    needs: plan
+    if: needs.plan.outputs.has_cities == 'true' && inputs.confirm == true
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel_cities || '1') }}
+      matrix:
+        city: ${{ fromJSON(needs.plan.outputs.cities_json) }}
+    uses: ayeeff/osm_useast/.github/workflows/capture-city-base-tiles.yml@master
+    with:
+      mode: cbd
+      city: ${{ matrix.city.slug }}
+      lat: ${{ matrix.city.lat }}
+      lon: ${{ matrix.city.lng }}
+      bbox: ${{ matrix.city.bbox }}
+      cameras: ${{ inputs.cameras }}
+      shards: ${{ inputs.shards }}
+      patch_satellite: ${{ inputs.patch_satellite }}
+    secrets: inherit
+
+  preflight:
+    needs: [plan, fly]
+    if: needs.plan.outputs.has_cities == 'true' && inputs.confirm == true
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel_cities || '1') }}
+      matrix:
+        city: ${{ fromJSON(needs.plan.outputs.cities_json) }}
+    uses: ayeeff/osm_useast/.github/workflows/preflight-satellite-patch.yml@master
+    with:
+      city: ${{ matrix.city.slug }}
+      limit: ${{ inputs.preflight_limit }}
+    secrets: inherit

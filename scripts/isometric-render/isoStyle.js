@@ -237,6 +237,7 @@ function buildRoadLayers(sourceLayer, isProtomaps, hasSatellite = false, boxline
 export function buildSatelliteAndTerrainLayers({
   enableSatellite = true,
   enableTerrain = true,
+  styledGround = false,
 } = {}) {
   const layers = [];
   if (enableSatellite) {
@@ -244,11 +245,19 @@ export function buildSatelliteAndTerrainLayers({
       id: "satellite-ground",
       type: "raster",
       source: "sat",
-      paint: {
-        "raster-opacity": 0.85,
-        "raster-contrast": 0.12,
-        "raster-saturation": -0.08,
-      },
+      paint: styledGround
+        ? {
+            // Stage 2 (2D-first workflow): the ground is a FLUX-styled, gated flat
+            // 2D tile, so it is drawn unmodified at full opacity. The contrast /
+            // saturation shift below exists to pull raw satellite toward the
+            // illustration palette and would double-grade an already styled tile.
+            "raster-opacity": 1.0,
+          }
+        : {
+            "raster-opacity": 0.85,
+            "raster-contrast": 0.12,
+            "raster-saturation": -0.08,
+          },
     });
   }
   if (enableTerrain) {
@@ -268,7 +277,7 @@ export function buildSatelliteAndTerrainLayers({
 }
 
 export function buildProtomapsStyleLayers(options = {}) {
-  const { enableSatellite = true, enableTerrain = true } = options;
+  const { enableSatellite = true, enableTerrain = true, styledGround = false } = options;
   const hExpr = [
     "coalesce",
     ["get", "height"],
@@ -281,7 +290,11 @@ export function buildProtomapsStyleLayers(options = {}) {
   return {
     baseLayers: [{ id: "bg", type: "background", paint: { "background-color": "#c9c2b2" } }],
     overlayLayers: [
-      ...buildSatelliteAndTerrainLayers({ enableSatellite, enableTerrain }),
+      ...buildSatelliteAndTerrainLayers({ enableSatellite, enableTerrain, styledGround }),
+      // Stage 2: with a styled 2D ground raster the flat vector ground covers
+      // (earth, parks, water, roads) are omitted - the styled tile already paints
+      // them in the target palette. Only the extruded 3D layers remain.
+      ...(styledGround ? [] : [
       {
         id: "earth",
         type: "fill",
@@ -322,6 +335,7 @@ export function buildProtomapsStyleLayers(options = {}) {
         },
       },
       ...buildRoadLayers("roads", true, enableSatellite),
+      ]),
       {
         id: "trees-3d-canopy",
         type: "fill-extrusion",
@@ -384,7 +398,7 @@ export function buildOpenMapTilesBoxMaskLayers({ buildingSource = "vec" } = {}) 
 }
 
 export function buildOpenMapTilesStyleLayers(options = {}) {
-  const { enableSatellite = true, enableTerrain = true, boxline = false, buildingSource = "vec" } = options;
+  const { enableSatellite = true, enableTerrain = true, boxline = false, buildingSource = "vec", styledGround = false } = options;
   const hExpr = ["coalesce", ["get", "render_height"], ["get", "height"], 12];
   const minHExpr = ["coalesce", ["get", "render_min_height"], ["get", "min_height"], 0];
   const parkOpacity = enableSatellite ? 0.45 : 0.92;
@@ -392,7 +406,12 @@ export function buildOpenMapTilesStyleLayers(options = {}) {
   return {
     baseLayers: [{ id: "bg", type: "background", paint: { "background-color": "#c9c2b2" } }],
     overlayLayers: [
-      ...buildSatelliteAndTerrainLayers({ enableSatellite, enableTerrain }),
+      ...buildSatelliteAndTerrainLayers({ enableSatellite, enableTerrain, styledGround }),
+      // Stage 2: the FLUX-styled 2D tile is the ground; flat vector covers
+      // (landcover, parks, water, roads) would repaint over it in the generic
+      // palette, so they are omitted. Extruded 3D layers stay: deterministic
+      // buildings and 3D canopies come from vector geometry, never from the model.
+      ...(styledGround ? [] : [
       {
         id: "landcover-green",
         type: "fill",
@@ -468,6 +487,7 @@ export function buildOpenMapTilesStyleLayers(options = {}) {
       },
       { id: "waterway", type: "line", source: "vec", "source-layer": "waterway", paint: { "line-color": "#4c6b78", "line-width": 2.5 } },
       ...buildRoadLayers("transportation", false, enableSatellite, boxline),
+      ]),
       {
         id: "trees-3d-canopy",
         type: "fill-extrusion",

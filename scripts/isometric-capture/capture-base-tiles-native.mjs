@@ -17,6 +17,11 @@ import {
   createOvertureBuildingSource,
   isOvertureTileUrl,
 } from "./overture-buildings.mjs";
+import {
+  STYLED_GROUND_TILE_TEMPLATE,
+  isStyledGroundTileUrl,
+  createStyledGroundSource,
+} from "./styled-ground.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../..");
@@ -45,6 +50,16 @@ const LIMIT = parseInt(arg("limit", "0"), 10);
 const OVERTURE_FILL = BOXLINE && !argv.includes("--no-overture") &&
   String(process.env.OVERTURE_FILL ?? "true").toLowerCase() !== "false";
 const overtureBuildings = OVERTURE_FILL ? createOvertureBuildingSource() : null;
+// Stage 2 (2D-first workflow): optional raster PMTiles of FLUX-styled, gate-passed
+// flat 2D tiles (built by build-styled-ground-pmtiles.mjs) used as the iso3d
+// ground plane. When set, iso3d captures draw the styled 2D ground under the
+// deterministic vector building extrusions instead of ESRI satellite imagery.
+const STYLED_PMTILES = (arg("styled-pmtiles", process.env.STYLED_PMTILES || "") || "").trim();
+const DEBUG_STYLED = ["1", "true"].includes(String(process.env.STYLED_DEBUG ?? "").toLowerCase());
+const styledSource = STYLED_PMTILES ? await createStyledGroundSource({ url: STYLED_PMTILES }) : null;
+if (styledSource) {
+  console.log(`styled ground: ${STYLED_PMTILES} (z${styledSource.minZoom}-z${styledSource.maxZoom})`);
+}
 
 const plan = JSON.parse(fs.readFileSync(PLAN_PATH, "utf8"));
 const myTasks = plan.tasks.filter((_, i) => i % SHARDS === SHARD).slice(0, LIMIT > 0 ? LIMIT : undefined);
@@ -231,11 +246,19 @@ async function fetchCached(url) {
 
 const map = new mbgl.Map({
   request(req, callback) {
-    const source = overtureBuildings && isOvertureTileUrl(req.url)
-      ? overtureBuildings.handleUrl(req.url)
-      : fetchCached(req.url);
+    const styledHit = Boolean(styledSource) && isStyledGroundTileUrl(req.url);
+    const source = styledHit
+      ? styledSource.handleUrl(req.url)
+      : overtureBuildings && isOvertureTileUrl(req.url)
+        ? overtureBuildings.handleUrl(req.url)
+        : fetchCached(req.url);
     source
-      .then((data) => (data && data.length ? callback(null, { data }) : callback(null, {})))
+      .then((data) => {
+        if (styledHit && DEBUG_STYLED) {
+          console.log(`styled req ${req.url} -> ${data ? data.length : 0} bytes`);
+        }
+        return data && data.length ? callback(null, { data }) : callback(null, {});
+      })
       .catch((err) => callback(err));
   },
   ratio: 1,
@@ -248,7 +271,7 @@ function computeZoom(lat, viewHeightMeters, heightPx) {
   return Math.max(10, Math.min(18.5, rawZoom));
 }
 
-function buildStyle({ enableSatellite = false, boxline = false, mask = false } = {}) {
+function buildStyle({ enableSatellite = false, boxline = false, mask = false, styledGround = false } = {}) {
   const useOverture = (boxline || mask) && overtureBuildings;
   const sources = {
     vec: { type: "vector", url: OPENFREEMAP_TILEJSON },
@@ -270,10 +293,18 @@ function buildStyle({ enableSatellite = false, boxline = false, mask = false } =
       layers: buildOpenMapTilesBoxMaskLayers({ buildingSource }),
     };
   }
-  const styleOpts = { enableSatellite, enableTerrain: false, boxline, buildingSource };
+  const styleOpts = { enableSatellite, enableTerrain: false, boxline, buildingSource, styledGround };
   const { baseLayers, overlayLayers } = buildOpenMapTilesStyleLayers(styleOpts);
   if (enableSatellite) {
-    sources.sat = { type: "raster", tiles: [ESRI_SATELLITE_TILES], tileSize: 256, maxzoom: 18 };
+    sources.sat = styledGround
+      ? {
+          type: "raster",
+          tiles: [STYLED_GROUND_TILE_TEMPLATE],
+          tileSize: 512,
+          minzoom: styledSource.minZoom,
+          maxzoom: styledSource.maxZoom,
+        }
+      : { type: "raster", tiles: [ESRI_SATELLITE_TILES], tileSize: 256, maxzoom: 18 };
   }
   return {
     version: 8,
@@ -333,16 +364,22 @@ function ensureStyle(key, opts) {
 }
 
 const shardManifest = {
-  shard: SHARD, shards: SHARDS, boxline: BOXLINE,
+  shard: SHARD, shards: SHARDS, boxline: BOXLINE, styledPmtiles: STYLED_PMTILES || null,
   tasks: [], consoleErrors: [], startedAt: new Date().toISOString(),
 };
 let done = 0;
 
 for (const t of myTasks) {
   const useBoxline = BOXLINE && t.kind === "iso3d" && t.style !== "raw";
-  const enableSat = NO_SAT ? false : (useBoxline ? false : (t.kind === "topdown" ? Boolean(t.sat) : true));
-  const colorKey = useBoxline ? "boxline-color" : (enableSat ? "simcity-sat" : "simcity-nosat");
-  const colorOpts = { enableSatellite: enableSat, boxline: useBoxline, mask: false };
+  // Styled ground applies to the iso3d camera only: the topdown pass is the flat
+  // source the style model reads, so re-rendering it from styled tiles would be
+  // circular. With styled ground, satellite stays on even under boxline.
+  const useStyledGround = Boolean(styledSource) && !NO_SAT && t.kind === "iso3d" && t.style !== "raw";
+  const enableSat = NO_SAT ? false : (useStyledGround ? true : (useBoxline ? false : (t.kind === "topdown" ? Boolean(t.sat) : true)));
+  const colorKey = useStyledGround
+    ? (useBoxline ? "boxline-styled" : "styled-sat")
+    : (useBoxline ? "boxline-color" : (enableSat ? "simcity-sat" : "simcity-nosat"));
+  const colorOpts = { enableSatellite: enableSat, boxline: useBoxline, mask: false, styledGround: useStyledGround };
   ensureStyle(colorKey, colorOpts);
 
   const zoom = t.kind === "topdown" ? t.zoom : computeZoom(t.lat, t.viewHeight, t.sizePx);
@@ -409,6 +446,7 @@ for (const t of myTasks) {
         id: t.id, kind: t.kind, z: t.z, x: t.x, y: t.y,
         lat: t.lat, lon: t.lon,
         style: useBoxline ? "boxline" : (t.style || "simcity"),
+        styledGround: useStyledGround,
         bytes: styled.length,
         tiles: tileRecs,
       });
@@ -427,6 +465,7 @@ for (const t of myTasks) {
   console.log("[" + done + "/" + myTasks.length + "] " + t.id + " " + (ok ? "ok" : "FAILED"));
 }
 
+if (styledSource) styledSource.close();
 map.release();
 
 shardManifest.finishedAt = new Date().toISOString();

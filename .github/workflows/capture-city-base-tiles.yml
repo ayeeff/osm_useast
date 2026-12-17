@@ -65,6 +65,11 @@ on:
         type: boolean
         required: false
         default: true
+      styled_pmtiles:
+        description: "Optional raster PMTiles (https URL or runner-local path) of Stage-1 FLUX-styled flat 2D tiles used as the iso3d ground plane"
+        type: string
+        required: false
+        default: ""
     # Named secrets this workflow needs. The caller passes them with
     # `secrets: inherit`; `inherit` is only valid on the CALLING job, not
     # under on.workflow_call, where GitHub rejects the whole workflow.
@@ -136,6 +141,10 @@ on:
         type: boolean
         required: false
         default: true
+      styled_pmtiles:
+        description: "Optional raster PMTiles (https URL or runner-local path) of Stage-1 FLUX-styled flat 2D tiles used as the iso3d ground plane"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -326,6 +335,7 @@ jobs:
           CAMERAS: ${{ inputs.cameras }}
           BBOX: ${{ inputs.bbox }}
           BOXLINE: ${{ inputs.boxline }}
+          STYLED_PMTILES: ${{ inputs.styled_pmtiles }}
         run: |
           set -euo pipefail
           if [ "$MODE" = "manhattan" ]; then
@@ -338,6 +348,7 @@ jobs:
           ARGS=(--plan plan.json --out out)
           if [ "$NO_SAT" = "true" ]; then ARGS+=(--no-sat); fi
           if [ "$BOXLINE" = "true" ]; then ARGS+=(--boxline); fi
+          if [ -n "${STYLED_PMTILES:-}" ]; then ARGS+=(--styled-pmtiles "$STYLED_PMTILES"); fi
           xvfb-run -a -s "-screen 0 1024x1024x24" node scripts/isometric-capture/capture-base-tiles-native.mjs "${ARGS[@]}" --shard "$SHARD" --shards "$SHARD_COUNT"
 
       - name: Upload shard ${{ matrix.shard }} directly to R2

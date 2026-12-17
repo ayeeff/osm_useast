@@ -36,6 +36,11 @@ const RENDER_MODE = (urlParams.get("mode") || "day").toLowerCase();
 const ENABLE_SATELLITE = urlParams.get("sat") !== "0";
 const ENABLE_TERRAIN = urlParams.get("terrain") !== "0";
 const SAT_PMTILES = (urlParams.get("sat_pmtiles") || "").trim();
+// Stage 2 (2D-first workflow): a raster PMTiles archive of FLUX-styled flat 2D
+// tiles used as the ground plane. When present it replaces the raw satellite
+// raster and the style stops repainting flat vector ground covers over it.
+const STYLED_SAT_PMTILES = (urlParams.get("styled_sat_pmtiles") || "").trim();
+const STYLED_GROUND = STYLED_SAT_PMTILES.length > 0;
 const DEM_PMTILES = (urlParams.get("dem_pmtiles") || "").trim();
 const SLUG = (urlParams.get("slug") || "").trim().toLowerCase();
 const PMTILES_PARAM = (urlParams.get("pmtiles") || "").trim();
@@ -68,6 +73,7 @@ async function resolveSourceConfig() {
   const styleOpts = {
     enableSatellite: ENABLE_SATELLITE,
     enableTerrain: ENABLE_TERRAIN,
+    styledGround: STYLED_GROUND && ENABLE_SATELLITE,
   };
 
   for (const pmUrl of candidates) {
@@ -121,8 +127,9 @@ async function resolveBuildingSource() {
 function buildExtraSources() {
   const extra = {};
   if (ENABLE_SATELLITE) {
-    extra.sat = SAT_PMTILES
-      ? { type: "raster", url: `pmtiles://${SAT_PMTILES}`, tileSize: 256 }
+    const satUrl = STYLED_SAT_PMTILES || SAT_PMTILES;
+    extra.sat = satUrl
+      ? { type: "raster", url: `pmtiles://${satUrl}`, tileSize: STYLED_GROUND ? 512 : 256 }
       : { type: "raster", tiles: [ESRI_SATELLITE_TILES], tileSize: 256, maxzoom: 18 };
   }
   if (ENABLE_TERRAIN) {

@@ -40,3 +40,26 @@ Build & serve
   npm install
   npm run build
   npm run preview -- --port 4173 --strictPort
+
+Stage 2 local addition: styled 2D ground (2D-first workflow)
+-----------------------------------------------------------
+Unlike the verbatim source, this copy accepts a FLUX-styled flat 2D raster as
+the ground plane for the iso3d camera (the flat tile is styled and gated first,
+then buildings are extruded deterministically from vector geometry):
+
+  main.js / isoStyle.js  URL param `styled_sat_pmtiles=<raster PMTiles>` (browser
+                         preview) and style option `styledGround: true`, which
+                         draws `satellite-ground` at opacity 1 with no
+                         contrast/saturation shift and drops the flat vector
+                         ground covers (landcover, parks, water, roads). The
+                         extruded buildings and 3D canopies stay.
+  capture runner         scripts/isometric-capture/capture-base-tiles-native.mjs
+                         `--styled-pmtiles <file-or-https-url>` (iso3d tasks only)
+  archive builder        scripts/isometric-capture/build-styled-ground-pmtiles.mjs
+                         packs <dir>/z<z>/<x>_<y>.png styled tiles into raster
+                         PMTiles (tileType 2/3/4 by extension)
+  styled-ground source   scripts/isometric-capture/styled-ground.mjs serves the
+                         archive to maplibre-gl-native; requests above the
+                         archive max zoom are answered with the ancestor tile,
+                         so a z14-only archive still grounds z15 iso3d children.
+                         Set STYLED_DEBUG=1 to log each styled tile request.

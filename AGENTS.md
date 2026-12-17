@@ -258,3 +258,14 @@ has completed on CI yet, so the CI figure is an estimate, not a measurement.
    into focused modules behind one facade.
 7. **A destructive `.pmtiles` patch snapshots first**, under
    `backups/pmtiles/<YYYYMMDD>/`.
+8. **Always mirror shared changes across every region repo.** The region repos
+   (`osm_useast`, `osm_eastasia`, `osm_eu`, `osm_mena`, `osm_others`,
+   `osm_theamericas`, `osm_uswest`) carry copies of the same pipeline:
+   `scripts/isometric-capture/`, `scripts/isometric-render/` and
+   `.github/workflows/`. Only region data (`cities-neighborhoods.json`,
+   `scripts/satellite-city-scopes.json`, `scripts/iso-cities.json`) is meant
+   to differ, though a few shared files have drifted between repos, so check
+   the target copy before overwriting. Apply every shared change to all seven
+   region repos in the same session, verify the touched files are hash-equal
+   across repos, and say which repos were mirrored. Never land a shared fix
+   in one region only.

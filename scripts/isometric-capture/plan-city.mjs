@@ -89,14 +89,16 @@ if (BBOX) {
   rows = y1 - y0 + 1;
   scopeText = `${CITY} bbox ${minLon},${minLat},${maxLon},${maxLat}`;
 } else {
+  // a non-square block is allowed: --cols x --rows native z14 cells
+  const blockCols = Math.max(1, parseInt(arg("cols", String(CELLS)), 10));
+  const blockRows = Math.max(1, parseInt(arg("rows", String(CELLS)), 10));
   const cx = lonToTileX(LON, Z);
   const cy = latToTileY(LAT, Z);
-  const half = Math.floor(CELLS / 2);
-  x0 = cx - half;
-  y0 = cy - half;
-  cols = CELLS;
-  rows = CELLS;
-  scopeText = `${CITY} CBD - ${CELLS}x${CELLS} native z14 block centred on ${LAT}, ${LON}`;
+  x0 = cx - Math.floor(blockCols / 2);
+  y0 = cy - Math.floor(blockRows / 2);
+  cols = blockCols;
+  rows = blockRows;
+  scopeText = `${CITY} CBD - ${blockCols}x${blockRows} native z14 block centred on ${LAT}, ${LON}`;
 }
 
 const z14 = [];

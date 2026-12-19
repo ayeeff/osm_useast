@@ -59,6 +59,8 @@ on:
 
 permissions:
   contents: read
+  # the called capture workflow pulls its shard artifacts, which needs actions: read
+  actions: read
 
 concurrency:
   group: city-3d-sweep-${{ inputs.scope }}-${{ inputs.cities }}

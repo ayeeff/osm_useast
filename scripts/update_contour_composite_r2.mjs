@@ -34,6 +34,8 @@ function makeS3() {
     region: "auto",
     endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
     credentials: { accessKeyId, secretAccessKey },
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
     maxAttempts: 5,
   });
 }
@@ -116,18 +118,18 @@ async function processShard(s3, task) {
       if (item.size > LARGE_BYTES) {
         audit.largePasses.push({ key: item.key, reason: "oversized-bytes", bytes: item.size });
       }
-      let getRes;
+      let getRes, rawBytes;
       try {
         getRes = await s3.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: item.key }), { abortSignal: AbortSignal.timeout(30000) });
+        if (!FORCE && getRes.Metadata && getRes.Metadata["contour-composite"] === "v33") {
+          audit.skippedAlreadyUpdated++;
+          continue;
+        }
+        rawBytes = Buffer.from(await getRes.Body.transformToByteArray());
       } catch (e) {
         audit.errors.r2Io.push({ key: item.key, op: "get", error: String(e.message).slice(0, 160) });
         continue;
       }
-      if (!FORCE && getRes.Metadata && getRes.Metadata["contour-composite"] === "v33") {
-        audit.skippedAlreadyUpdated++;
-        continue;
-      }
-      const rawBytes = Buffer.from(await getRes.Body.transformToByteArray());
       if (!rawBytes.length) {
         audit.errors.decode.push({ key: item.key, reason: "empty-buffer" });
         continue;

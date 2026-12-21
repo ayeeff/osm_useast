@@ -1,0 +1,102 @@
+name: Update R2 Base Tiles to Contour-Composite (v33)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Optional comma-separated city slugs (empty = all cities in this repo)"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Re-process tiles already tagged contour-composite=v33"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Scan and detect large/error passes without writing to R2"
+        required: false
+        default: false
+        type: boolean
+      target_tiles:
+        description: "Target tiles per shard job"
+        required: false
+        default: "4500"
+        type: string
+      concurrency:
+        description: "Parallel R2 workers per job"
+        required: false
+        default: "12"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      chunks_json: ${{ steps.make_plan.outputs.chunks_json }}
+      has_chunks: ${{ steps.make_plan.outputs.has_chunks }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Plan shard matrix
+        id: make_plan
+        run: |
+          ARGS="--plan --target-tiles ${{ inputs.target_tiles }} --out chunks.json"
+          if [ -n "${{ inputs.cities }}" ]; then
+            ARGS="${ARGS} --cities ${{ inputs.cities }}"
+          fi
+          node scripts/update_contour_composite_r2.mjs ${ARGS}
+          CHUNKS=$(cat chunks.json)
+          echo "chunks_json=${CHUNKS}" >> "$GITHUB_OUTPUT"
+          if [ "${CHUNKS}" = "[]" ] || [ -z "${CHUNKS}" ]; then
+            echo "has_chunks=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_chunks=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  update:
+    needs: plan
+    if: ${{ needs.plan.outputs.has_chunks == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        chunk: ${{ fromJson(needs.plan.outputs.chunks_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-save --no-audit --no-fund sharp @aws-sdk/client-s3
+      - name: Update R2 contour-composite tiles & detect anomalies
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          CHUNK_JSON: ${{ toJson(matrix.chunk) }}
+        run: |
+          mkdir -p work
+          ARGS="--concurrency ${{ inputs.concurrency }} --out work/audit.json"
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS="${ARGS} --force"
+          fi
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            ARGS="${ARGS} --dry-run"
+          fi
+          node scripts/update_contour_composite_r2.mjs --chunk-json "$CHUNK_JSON" ${ARGS}
+      - name: Upload shard audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: contour-audit-${{ matrix.chunk.city }}-shard-${{ matrix.chunk.shardIndex }}
+          path: work/audit.json
+          retention-days: 14

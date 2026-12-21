@@ -118,7 +118,7 @@ async function processShard(s3, task) {
       }
       let getRes;
       try {
-        getRes = await s3.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: item.key }));
+        getRes = await s3.send(new GetObjectCommand({ Bucket: R2_BUCKET, Key: item.key }), { abortSignal: AbortSignal.timeout(30000) });
       } catch (e) {
         audit.errors.r2Io.push({ key: item.key, op: "get", error: String(e.message).slice(0, 160) });
         continue;
@@ -171,7 +171,7 @@ async function processShard(s3, task) {
             Body: outPng,
             ContentType: "image/png",
             Metadata: { "contour-composite": "v33" },
-          }));
+          }), { abortSignal: AbortSignal.timeout(30000) });
         } catch (e) {
           audit.errors.r2Io.push({ key: item.key, op: "put", error: String(e.message).slice(0, 160) });
           continue;
@@ -223,20 +223,27 @@ const { S3Client, ListObjectsV2Command, GetObjectCommand, PutObjectCommand } = a
 const { decomposeIso3dSourceRgb } = await import("./lib/iso3d_decompose.mjs");
 const { buildIso3dContourCompositeRgb } = await import("./lib/iso3d_contour_composite.mjs");
 
-const s3 = makeS3();
-const tasks = CHUNK_JSON ? [JSON.parse(CHUNK_JSON)] : buildPlan(master);
-const audits = [];
-for (const task of tasks) {
-  const audit = await processShard(s3, task);
-  audits.push(audit);
-  const errCount = audit.errors.decode.length + audit.errors.compositeTile.length + audit.errors.blankOrSolid.length + audit.errors.r2Io.length + (audit.errors.countMismatch ? 1 : 0);
-  console.log(`[contour-r2] ${audit.repo}/${audit.city} shard=${audit.shard} updated=${audit.updated} skipped=${audit.skippedAlreadyUpdated} large=${audit.largePasses.length} errors=${errCount} ms=${audit.ms}`);
-  if (!DRY_RUN) {
-    const auditKey = `tmp/contour-composite-audits/${audit.repo}/${audit.city}-shard-${task.shardIndex}.json`;
-    await s3.send(new PutObjectCommand({ Bucket: R2_BUCKET, Key: auditKey, Body: Buffer.from(JSON.stringify(audit, null, 2)), ContentType: "application/json" }));
+async function main() {
+  const s3 = makeS3();
+  const tasks = CHUNK_JSON ? [JSON.parse(CHUNK_JSON)] : buildPlan(master);
+  const audits = [];
+  for (const task of tasks) {
+    const audit = await processShard(s3, task);
+    audits.push(audit);
+    const errCount = audit.errors.decode.length + audit.errors.compositeTile.length + audit.errors.blankOrSolid.length + audit.errors.r2Io.length + (audit.errors.countMismatch ? 1 : 0);
+    console.log(`[contour-r2] ${audit.repo}/${audit.city} shard=${audit.shard} updated=${audit.updated} skipped=${audit.skippedAlreadyUpdated} large=${audit.largePasses.length} errors=${errCount} ms=${audit.ms}`);
+    if (!DRY_RUN) {
+      const auditKey = `tmp/contour-composite-audits/${audit.repo}/${audit.city}-shard-${task.shardIndex}.json`;
+      await s3.send(new PutObjectCommand({ Bucket: R2_BUCKET, Key: auditKey, Body: Buffer.from(JSON.stringify(audit, null, 2)), ContentType: "application/json" }), { abortSignal: AbortSignal.timeout(30000) });
+    }
+  }
+  if (OUT_FILE) {
+    fs.mkdirSync(path.dirname(path.resolve(OUT_FILE)), { recursive: true });
+    fs.writeFileSync(OUT_FILE, JSON.stringify({ repo: REPO_NAME, audits }, null, 2));
   }
 }
-if (OUT_FILE) {
-  fs.mkdirSync(path.dirname(path.resolve(OUT_FILE)), { recursive: true });
-  fs.writeFileSync(OUT_FILE, JSON.stringify({ repo: REPO_NAME, audits }, null, 2));
-}
+
+main().then(() => process.exit(0)).catch((e) => {
+  console.error("contour-r2 fatal:", e);
+  process.exit(1);
+});

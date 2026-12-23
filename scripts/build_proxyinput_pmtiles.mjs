@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 /**
- * build_proxyinput_pmtiles.mjs
+ * build_proxyinput_pmtiles.mjs (v4 — Distinct Cartographic & Urban Roof Features)
  *
- * 1) Optionally removes old z14/z15 base-tile cells under `tmp/base-tiles/<city>/`
- *    in R2 `globe` (`--delete-base-tiles`).
- * 2) Renders the entire city's seamless orthographic z15 (512x512) proxy input
- *    archive (`data/<city>-2d/<city>-proxyinput.pmtiles`) covering every z14 quad
- *    in `<city>-satellite.pmtiles` (or `--bbox`), with 0.0px seam error.
- * 3) Uploads a 3x3 (1536x1536) visual verification stitch to
- *    `tmp/proxyinput-verify/<city>-3x3.png`.
+ * Renders a city's seamless orthographic z15 (512x512) proxy input archive
+ * (`data/<city>-2d/<city>-proxyinput.pmtiles`) with 0.0px seam error:
+ *   - Distinct water bodies & canals (deep cerulean + dark bank border + highlight)
+ *   - Distinct forests (deep canopy green + tree clusters) vs parks (bright meadow + border)
+ *   - Multi-tier road hierarchy (dual-stroke casings + centerlines + rail ties)
+ *   - Urban architectural roof features (pitched ridge lines on homes, inset parapets
+ *     & rooftop HVAC/penthouse mechanicals on larger urban/commercial buildings)
  */
 
 import fs from "node:fs";
@@ -42,26 +42,31 @@ const OVERTURE_TRANSPORT_URL =
   process.env.OVERTURE_TRANSPORT_PMTILES ||
   `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${OVERTURE_RELEASE}/transportation.pmtiles`;
 
-const ROOF_TONES = ["#d2603e", "#546072", "#d8a252"];
-const TOWER_ROOF_TONES = ["#7c90a4", "#9aa5b0", "#b8a894", "#63778c"];
+const SMALL_ROOF_TONES = ["#d65c3a", "#4f5d73", "#d9a44e", "#b8524c"]; // terracotta, slate, ochre, brick
+const LARGE_ROOF_TONES = ["#7c8694", "#5c6878", "#948c80", "#c28f52"]; // concrete-steel, slate-tower, warm-stone, amber-roof
 const EARTH_BG = "#c8c0b0";
-const PARK_FILL = "#9eb585";
-const WATER_FILL = "#4c8ca8";
-const ROAD_STROKE = "#2d3139";
-const BLD_STROKE = "#1e222a";
+const FOREST_FILL = "#528243";
+const FOREST_STROKE = "#355c2a";
+const PARK_FILL = "#7eb85a";
+const PARK_STROKE = "#4d7d34";
+const WATER_FILL = "#247bb5";
+const WATER_BANK = "#13476b";
+const WATER_GLINT = "#58ace0";
+const BLD_STROKE = "#1a1e26";
 
-const GREEN_KINDS = new Set([
-  "park", "forest", "wood", "grass", "meadow", "garden", "scrub",
-  "golf_course", "nature_reserve", "recreation_ground", "orchard",
-  "vineyard", "village_green", "allotments", "cemetery", "national_park",
-  "wetland", "heath", "grassland", "trees",
+const FOREST_KINDS = new Set(["forest", "wood", "trees", "nature_reserve", "national_park", "scrub", "orchard"]);
+const PARK_KINDS = new Set([
+  "park", "grass", "meadow", "garden", "golf_course", "recreation_ground",
+  "vineyard", "village_green", "allotments", "cemetery", "wetland", "heath", "grassland",
 ]);
 
 function parseArgs(argv) {
   const out = {
     city: "",
     bbox: "",
+    z15Box: null,
     workDir: "work/proxyinput",
+    outDir: null,
     concurrency: 12,
     format: "webp",
     upload: false,
@@ -72,7 +77,9 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--city") out.city = argv[++i];
     else if (a === "--bbox") out.bbox = argv[++i];
+    else if (a === "--z15-box") out.z15Box = argv[++i].split(",").map(Number);
     else if (a === "--work-dir") out.workDir = argv[++i];
+    else if (a === "--out-dir") out.outDir = argv[++i];
     else if (a === "--concurrency") out.concurrency = Math.max(1, Number(argv[++i]) || 12);
     else if (a === "--format") out.format = argv[++i];
     else if (a === "--upload") out.upload = true;
@@ -140,8 +147,7 @@ class HttpsSource {
 }
 
 async function deletePrefixR2(s3, prefix) {
-  let token;
-  let totalDeleted = 0;
+  let token, totalDeleted = 0;
   do {
     const list = await s3.send(new ListObjectsV2Command({ Bucket: BUCKET, Prefix: prefix, ContinuationToken: token }));
     const keys = (list.Contents || []).map((o) => ({ Key: o.Key }));
@@ -159,7 +165,6 @@ async function deletePrefixR2(s3, prefix) {
         }
         totalDeleted += batch.length;
       }
-      if (totalDeleted % 5000 === 0) console.log(`  deleted ${totalDeleted} objects under ${prefix}...`);
     }
     token = list.IsTruncated ? list.NextContinuationToken : undefined;
   } while (token);
@@ -171,9 +176,7 @@ async function headObjectSize(s3, key) {
   try {
     const r = await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key }));
     return Number(r.ContentLength || 0);
-  } catch {
-    return 0;
-  }
+  } catch { return 0; }
 }
 
 async function tryDownloadR2(s3, key, localPath) {
@@ -230,9 +233,7 @@ async function uploadFileR2(s3, filePath, key, contentType) {
   } catch (err) {
     await s3.send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: key, UploadId })).catch(() => {});
     throw err;
-  } finally {
-    fs.closeSync(fd);
-  }
+  } finally { fs.closeSync(fd); }
   console.log(`UPLOADED R2: ${BUCKET}/${key} (${(stat.size / 1e6).toFixed(1)} MB, ${totalParts} parts)`);
 }
 
@@ -263,31 +264,88 @@ function lineToSvgPath(lines, ox, oy, scale) {
   return d;
 }
 
-function hashToneFrom(arr, gx, gy) {
+function hashInt(gx, gy) {
   const qx = Math.round(gx / 8), qy = Math.round(gy / 8);
-  const h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663)) >>> 0;
-  return arr[h % arr.length];
+  return (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663)) >>> 0;
 }
 
-function hashTone(gx, gy) {
-  return hashToneFrom(ROOF_TONES, gx, gy);
-}
-
-function roadWidth(props) {
+function classifyRoad(props) {
   const k = String(props.kind || props.class || "");
   const d = String(props.kind_detail || props.subclass || "");
-  if (k === "highway" || d === "motorway" || d === "trunk") return 5.0;
-  if (k === "major_road" || d === "primary" || d === "secondary") return 3.6;
-  if (d === "tertiary") return 2.8;
-  if (k === "minor_road" || d === "residential" || d === "unclassified") return 2.0;
-  if (k === "path" || d === "footway" || d === "service" || d === "track") return 1.3;
-  return 1.8;
+  if (k === "rail" || d === "rail" || d === "subway" || d === "tram" || d === "light_rail") return "rail";
+  if (k === "highway" || d === "motorway" || d === "trunk") return "highway";
+  if (k === "major_road" || d === "primary" || d === "secondary" || d === "tertiary") return "major";
+  if (k === "path" || d === "footway" || d === "cycleway" || d === "pedestrian" || d === "track") return "path";
+  return "minor";
+}
+
+function pointInRing(x, y, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i].x, yi = ring[i].y, xj = ring[j].x, yj = ring[j].y;
+    if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi)) inside = !inside;
+  }
+  return inside;
+}
+
+function ringArea(ring) {
+  let a = 0;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) a += ring[j].x * ring[i].y - ring[i].x * ring[j].y;
+  return Math.abs(a) * 0.5;
+}
+
+function addRoofFeatures(pts, bx0, by0, bx1, by1, h, roofRidgePaths, roofParapetPaths, roofHvacPaths, roofSkylightPaths) {
+  const bw = bx1 - bx0, bh = by1 - by0;
+  const maxDim = Math.max(bw, bh), minDim = Math.min(bw, bh);
+  if (maxDim < 6 || minDim < 4) return;
+  const fillRatio = ringArea(pts) / Math.max(1, bw * bh);
+  const cx = (bx0 + bx1) * 0.5, cy = (by0 + by1) * 0.5;
+
+  // Large commercial / urban / industrial buildings: inset parapet deck (rectangular only) + HVAC/skylights strictly inside polygon
+  if (minDim >= 18 && maxDim >= 24) {
+    if (fillRatio >= 0.72) {
+      const ins = Math.min(3.2, minDim * 0.14);
+      const ix0 = bx0 + ins, iy0 = by0 + ins, ix1 = bx1 - ins, iy1 = by1 - ins;
+      roofParapetPaths.push(`M${ix0.toFixed(1)},${iy0.toFixed(1)}L${ix1.toFixed(1)},${iy0.toFixed(1)}L${ix1.toFixed(1)},${iy1.toFixed(1)}L${ix0.toFixed(1)},${iy1.toFixed(1)}Z`);
+    }
+    const uw = Math.min(8.5, Math.max(4, bw * 0.18));
+    const uh = Math.min(6.5, Math.max(3.5, bh * 0.18));
+    const ux = cx - uw * 0.5, uy = cy - uh * 0.5;
+    if (pointInRing(ux, uy, pts) && pointInRing(ux + uw, uy, pts) && pointInRing(ux + uw, uy + uh, pts) && pointInRing(ux, uy + uh, pts)) {
+      roofHvacPaths.push(`M${ux.toFixed(1)},${uy.toFixed(1)}L${(ux + uw).toFixed(1)},${uy.toFixed(1)}L${(ux + uw).toFixed(1)},${(uy + uh).toFixed(1)}L${ux.toFixed(1)},${(uy + uh).toFixed(1)}Z`);
+    }
+    if (fillRatio >= 0.72 && maxDim >= 36 && (h & 1)) {
+      const sw = Math.min(11, bw * 0.25), sh = Math.min(4.2, bh * 0.13);
+      const sx = cx - sw * 0.5, sy = Math.min(by1 - sh - 4, cy + uh * 0.7 + 2);
+      if (pointInRing(sx, sy, pts) && pointInRing(sx + sw, sy + sh, pts)) {
+        roofSkylightPaths.push(`M${sx.toFixed(1)},${sy.toFixed(1)}L${(sx + sw).toFixed(1)},${sy.toFixed(1)}L${(sx + sw).toFixed(1)},${(sy + sh).toFixed(1)}L${sx.toFixed(1)},${(sy + sh).toFixed(1)}Z`);
+      }
+    }
+    return;
+  }
+
+  // Small / medium homes & row-houses: crisp pitched roof ridge line (only if compact & endpoints inside)
+  if (fillRatio < 0.58) return;
+  if (bw >= bh) {
+    const pad = Math.min(2.2, bw * 0.18);
+    if (pointInRing(bx0 + pad, cy, pts) && pointInRing(bx1 - pad, cy, pts)) {
+      roofRidgePaths.push(`M${(bx0 + pad).toFixed(1)},${cy.toFixed(1)}L${(bx1 - pad).toFixed(1)},${cy.toFixed(1)}`);
+    }
+  } else {
+    const pad = Math.min(2.2, bh * 0.18);
+    if (pointInRing(cx, by0 + pad, pts) && pointInRing(cx, by1 - pad, pts)) {
+      roofRidgePaths.push(`M${cx.toFixed(1)},${(by0 + pad).toFixed(1)}L${cx.toFixed(1)},${(by1 - pad).toFixed(1)}`);
+    }
+  }
 }
 
 async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocalBld, pmOvertureTrans, format }) {
-  const parkPaths = [], waterPaths = [], minorRoadLines = [], allRoadLines = [], bldBoxes = [], allBldPaths = [];
-  const roadBuckets = new Map();
-  const bldBuckets = new Map(ROOF_TONES.map((c) => [c, []]));
+  const forestPaths = [], parkPaths = [], waterPolyPaths = [], waterLineWide = [], waterLineThin = [];
+  const roads = { highway: [], major: [], minor: [], path: [], rail: [] };
+  const minorRoadLines = [], allRoadLines = [], bldBoxes = [], allBldPaths = [];
+  const bldBuckets = new Map([...SMALL_ROOF_TONES, ...LARGE_ROOF_TONES].map((c) => [c, []]));
+  const roofRidgePaths = [], roofParapetPaths = [], roofHvacPaths = [], roofSkylightPaths = [];
+  const forestTreeDots = [];
 
   let sawRoads = false;
   if (pmBase) {
@@ -307,9 +365,42 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
           const sc = span / layer.extent;
           for (let i = 0; i < layer.length; i++) {
             const f = layer.feature(i); if (f.type !== 3) continue;
-            if (!GREEN_KINDS.has(String(f.properties.kind || f.properties.kind_detail || ""))) continue;
-            const d = ringToSvgPath(f.loadGeometry(), fx, fy, sc);
-            if (d) parkPaths.push(d);
+            const k = String(f.properties.kind || f.properties.kind_detail || "");
+            if (FOREST_KINDS.has(k)) {
+              const geom = f.loadGeometry();
+              const d = ringToSvgPath(geom, fx, fy, sc);
+              if (d) {
+                forestPaths.push(d);
+                // Add deterministic canopy tree clusters inside vector forest bbox
+                const r0 = geom[0];
+                if (r0 && r0.length >= 3) {
+                  const fPts = r0.map((pt) => ({ x: fx + pt.x * sc, y: fy + pt.y * sc }));
+                  let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+                  for (const pt of fPts) {
+                    if (pt.x < x0) x0 = pt.x; if (pt.x > x1) x1 = pt.x;
+                    if (pt.y < y0) y0 = pt.y; if (pt.y > y1) y1 = pt.y;
+                  }
+                  const step = 22;
+                  const gx0 = Math.max(4, Math.ceil(x0 / step) * step), gx1 = Math.min(1020, x1);
+                  const gy0 = Math.max(4, Math.ceil(y0 / step) * step), gy1 = Math.min(1020, y1);
+                  if ((gx1 - gx0) * (gy1 - gy0) < 400000) {
+                    for (let ty = gy0; ty <= gy1; ty += step) {
+                      for (let tx = gx0; tx <= gx1; tx += step) {
+                        const hh = hashInt(z14x * 1024 + tx, z14y * 1024 + ty);
+                        if ((hh & 3) === 0) continue;
+                        const jx = tx + ((hh % 9) - 4), jy = ty + (((hh >> 3) % 9) - 4);
+                        if (!pointInRing(jx, jy, fPts)) continue;
+                        const rad = 5.5 + (hh % 4);
+                        forestTreeDots.push(`<circle cx="${jx.toFixed(1)}" cy="${jy.toFixed(1)}" r="${rad}" fill="#3c6e2f" stroke="#284c1e" stroke-width="0.9"/>`);
+                      }
+                    }
+                  }
+                }
+              }
+            } else if (PARK_KINDS.has(k)) {
+              const d = ringToSvgPath(f.loadGeometry(), fx, fy, sc);
+              if (d) parkPaths.push(d);
+            }
           }
         }
         const wLayer = vt.layers.water;
@@ -318,10 +409,17 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
           for (let i = 0; i < wLayer.length; i++) {
             const f = wLayer.feature(i);
             const geom = f.loadGeometry();
-            if (f.type === 3) { const d = ringToSvgPath(geom, fx, fy, sc); if (d) waterPaths.push(d); }
-            else if (f.type === 2) {
-              const d = lineToSvgPath(geom, fx, fy, sc); if (d) waterPaths.push(d);
-              for (const ln of geom) allRoadLines.push({ pts: ln.map((p) => ({ x: fx + p.x * sc, y: fy + p.y * sc })), w: 6 });
+            const wk = String(f.properties.kind || f.properties.kind_detail || "");
+            if (f.type === 3) {
+              const d = ringToSvgPath(geom, fx, fy, sc);
+              if (d) waterPolyPaths.push(d);
+            } else if (f.type === 2) {
+              const d = lineToSvgPath(geom, fx, fy, sc);
+              if (d) {
+                if (wk === "river" || wk === "canal") waterLineWide.push(d);
+                else waterLineThin.push(d);
+              }
+              for (const ln of geom) allRoadLines.push({ pts: ln.map((p) => ({ x: fx + p.x * sc, y: fy + p.y * sc })), w: 7 });
             }
           }
         }
@@ -331,18 +429,15 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
           const sc = span / rLayer.extent;
           for (let i = 0; i < rLayer.length; i++) {
             const f = rLayer.feature(i); if (f.type !== 2) continue;
-            const w = roadWidth(f.properties);
+            const cls = classifyRoad(f.properties);
             const geom = f.loadGeometry();
             const d = lineToSvgPath(geom, fx, fy, sc); if (!d) continue;
-            if (!roadBuckets.has(w)) roadBuckets.set(w, []);
-            roadBuckets.get(w).push(d);
-            const k = String(f.properties.kind || f.properties.class || "");
-            const kd = String(f.properties.kind_detail || f.properties.subclass || "");
-            const isMinor = k === "minor_road" || k === "path" || kd === "residential" || kd === "unclassified" || kd === "service" || kd === "living_street" || w <= 2.8;
+            roads[cls].push(d);
+            const w = cls === "highway" ? 7 : cls === "major" ? 5 : cls === "minor" ? 3 : 1.5;
             for (const ln of geom) {
               const pts = ln.map((p) => ({ x: fx + p.x * sc, y: fy + p.y * sc }));
               allRoadLines.push({ pts, w });
-              if (isMinor && pts.length >= 2) minorRoadLines.push(pts);
+              if ((cls === "minor" || cls === "path") && pts.length >= 2) minorRoadLines.push(pts);
             }
           }
         }
@@ -360,15 +455,15 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
         const sc = 1024 / rLayer.extent;
         for (let i = 0; i < rLayer.length; i++) {
           const f = rLayer.feature(i); if (f.type !== 2) continue;
-          const w = roadWidth(f.properties);
+          const cls = classifyRoad(f.properties);
           const geom = f.loadGeometry();
           const d = lineToSvgPath(geom, 0, 0, sc); if (!d) continue;
-          if (!roadBuckets.has(w)) roadBuckets.set(w, []);
-          roadBuckets.get(w).push(d);
+          roads[cls].push(d);
+          const w = cls === "highway" ? 7 : cls === "major" ? 5 : cls === "minor" ? 3 : 1.5;
           for (const ln of geom) {
             const pts = ln.map((p) => ({ x: p.x * sc, y: p.y * sc }));
             allRoadLines.push({ pts, w });
-            if (w <= 2.8 && pts.length >= 2) minorRoadLines.push(pts);
+            if ((cls === "minor" || cls === "path") && pts.length >= 2) minorRoadLines.push(pts);
           }
         }
       }
@@ -377,44 +472,31 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
 
   let bldCount = 0;
   const gOx = z14x * 1024, gOy = z14y * 1024;
-  const extrudedTowers = []; // { rings, h, extPx, sortY, gx, gy }
-  const tallShadows = [];
-  const addBldLayer = (bLayer, oyPx = 0) => {
+  const addBldLayer = (bLayer) => {
     const sc = 1024 / bLayer.extent;
     for (let i = 0; i < bLayer.length; i++) {
       const f = bLayer.feature(i); if (f.type !== 3) continue;
       const geom = f.loadGeometry(); if (!geom.length || geom[0].length < 3) continue;
-      const props = f.properties || {};
-      const h = Number(props.height) || (Number(props.num_floors) ? Number(props.num_floors) * 3.5 : 0);
-      const extPx = h >= 8 ? Math.min(160, Math.round(h * 0.65)) : 0;
-      // From southern neighbor tile (oyPx === 1024), only include extruded towers that reach up into [0..1024]
-      if (oyPx > 0 && extPx === 0) continue;
       let sx = 0, sy = 0, bx0 = 1e9, by0 = 1e9, bx1 = -1e9, by1 = -1e9;
-      const rings = geom.map((r) => r.map((pt) => {
-        const px = pt.x * sc, py = oyPx + pt.y * sc;
+      const r0 = geom[0];
+      const bPts = new Array(r0.length);
+      for (let k = 0; k < r0.length; k++) {
+        const px = r0[k].x * sc, py = r0[k].y * sc;
+        bPts[k] = { x: px, y: py };
+        sx += px; sy += py;
         if (px < bx0) bx0 = px; if (px > bx1) bx1 = px;
         if (py < by0) by0 = py; if (py > by1) by1 = py;
-        return { x: px, y: py };
-      }));
-      if (oyPx > 0 && by0 - extPx > 1030) continue;
-      const r0 = rings[0];
-      for (let k = 0; k < r0.length; k++) { sx += r0[k].x; sy += r0[k].y; }
-      const gx = gOx + sx / r0.length, gy = gOy + sy / r0.length;
-      if (extPx > 0) {
-        extrudedTowers.push({ rings, h, extPx, sortY: by1, gx, gy });
-        if (oyPx === 0) {
-          bldBoxes.push([bx0, by0, bx1, by1]);
-          tallShadows.push(ringToSvgPath(geom, Math.max(4, extPx * 0.45), Math.max(3, extPx * 0.25), sc));
-          bldCount++;
-        }
-      } else {
-        const d = ringToSvgPath(geom, 0, 0, sc);
-        if (d) {
-          bldBuckets.get(hashTone(gx, gy)).push(d);
-          allBldPaths.push(d);
-          bldBoxes.push([bx0, by0, bx1, by1]);
-          bldCount++;
-        }
+      }
+      const d = ringToSvgPath(geom, 0, 0, sc);
+      if (d) {
+        const h = hashInt(gOx + sx / r0.length, gOy + sy / r0.length);
+        const isLarge = Math.min(bx1 - bx0, by1 - by0) >= 18 && Math.max(bx1 - bx0, by1 - by0) >= 24;
+        const palette = isLarge ? LARGE_ROOF_TONES : SMALL_ROOF_TONES;
+        bldBuckets.get(palette[h % palette.length]).push(d);
+        allBldPaths.push(d);
+        bldBoxes.push([bx0, by0, bx1, by1]);
+        addRoofFeatures(bPts, bx0, by0, bx1, by1, h, roofRidgePaths, roofParapetPaths, roofHvacPaths, roofSkylightPaths);
+        bldCount++;
       }
     }
   };
@@ -423,20 +505,13 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
   if (ovTile && ovTile.data.byteLength > 0) {
     const vt = decodeMvt(ovTile.data);
     const bLayer = vt.layers.building || vt.layers.buildings || Object.values(vt.layers)[0];
-    if (bLayer) addBldLayer(bLayer, 0);
-    // Include tall towers from southern z14 neighbor that extrude upward into this quad (0.0px seam error)
-    const ovSouth = await pmOvertureBld.getZxy(14, z14x, z14y + 1).catch(() => null);
-    if (ovSouth && ovSouth.data.byteLength > 0) {
-      const vtS = decodeMvt(ovSouth.data);
-      const bLayerS = vtS.layers.building || vtS.layers.buildings || Object.values(vtS.layers)[0];
-      if (bLayerS) addBldLayer(bLayerS, 1024);
-    }
+    if (bLayer) addBldLayer(bLayer);
   } else if (pmLocalBld) {
     const lt = await pmLocalBld.getZxy(14, z14x, z14y).catch(() => null);
     if (lt && lt.data.byteLength > 0) {
       const vt = decodeMvt(lt.data);
       const bLayer = vt.layers.building || Object.values(vt.layers)[0];
-      if (bLayer) addBldLayer(bLayer, 0);
+      if (bLayer) addBldLayer(bLayer);
     }
   }
 
@@ -453,13 +528,14 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
         const exg = 2 * g - r - b;
         const t = exg > 10 && g > r + 2 && g > b + 4 ? Math.min(1, (exg - 10) / 30) : 0;
         vegGrid[i] = t;
-        gnd256[i * 3] = Math.round(200 + (156 - 200) * t);
-        gnd256[i * 3 + 1] = Math.round(192 + (182 - 192) * t);
-        gnd256[i * 3 + 2] = Math.round(176 + (126 - 176) * t);
+        // Subtle green tint so explicit vector forests (#528243) & parks (#7eb85a) pop cleanly
+        gnd256[i * 3] = Math.round(200 + (170 - 200) * t);
+        gnd256[i * 3 + 1] = Math.round(192 + (192 - 192) * t);
+        gnd256[i * 3 + 2] = Math.round(176 + (144 - 176) * t);
         const gx = i % 256, gy = (i - gx) >> 8;
-        if (t > 0.55 && (gx & 7) === 3 && (gy & 7) === 3) {
+        if (t > 0.6 && (gx & 7) === 3 && (gy & 7) === 3) {
           const h = (Math.imul(z14x * 256 + gx, 73856093) ^ Math.imul(z14y * 256 + gy, 19349663)) >>> 0;
-          if ((h & 15) === 0) treeDots.push(`<circle cx="${gx * 4 + 2}" cy="${gy * 4 + 2}" r="${4 + (h % 3)}" fill="#7ea664" stroke="#537042" stroke-width="0.8"/>`);
+          if ((h & 15) === 0) treeDots.push(`<circle cx="${gx * 4 + 2}" cy="${gy * 4 + 2}" r="${4.5 + (h % 3)}" fill="#5a8f46" stroke="#375e29" stroke-width="0.9"/>`);
         }
       }
       baseRgb = await sharp(gnd256, { raw: { width: 256, height: 256, channels: 3 } }).blur(1.2).resize(1024, 1024, { kernel: "cubic" }).raw().toBuffer();
@@ -481,7 +557,7 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
       }
     };
     for (const { pts, w } of allRoadLines) {
-      const half = Math.max(1.2, w * 0.45);
+      const half = Math.max(1.5, w * 0.5);
       for (let i = 1; i < pts.length; i++) {
         const a = pts[i - 1], b = pts[i];
         const steps = Math.max(1, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / 2));
@@ -534,8 +610,10 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
               const h = (Math.imul(Math.round(gOx + cx), 73856093) ^ Math.imul(Math.round(gOy + cy), 19349663)) >>> 0;
               const hw = 3.5 + (h % 3) * 0.45, hh = 2.6 + ((h >> 3) % 3) * 0.4;
               const d = `M${(cx - ux * hw - nx * hh).toFixed(1)},${(cy - uy * hw - ny * hh).toFixed(1)}L${(cx + ux * hw - nx * hh).toFixed(1)},${(cy + uy * hw - ny * hh).toFixed(1)}L${(cx + ux * hw + nx * hh).toFixed(1)},${(cy + uy * hw + ny * hh).toFixed(1)}L${(cx - ux * hw + nx * hh).toFixed(1)},${(cy - uy * hw + ny * hh).toFixed(1)}Z`;
-              bldBuckets.get(hashTone(gOx + cx, gOy + cy)).push(d);
+              bldBuckets.get(SMALL_ROOF_TONES[h % SMALL_ROOF_TONES.length]).push(d);
               allBldPaths.push(d);
+              // Pitched ridge line aligned along the row-house's road direction
+              roofRidgePaths.push(`M${(cx - ux * (hw * 0.72)).toFixed(1)},${(cy - uy * (hw * 0.72)).toFixed(1)}L${(cx + ux * (hw * 0.72)).toFixed(1)},${(cy + uy * (hw * 0.72)).toFixed(1)}`);
               bldCount++;
               for (let oy = -1; oy <= 1; oy++) {
                 const yy = gy512 + oy; if (yy < 0 || yy >= 512) continue;
@@ -551,56 +629,83 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
     }
   }
 
+  // Assemble layered SVG with distinct water, canals, forests, parks, roads, and urban roof features
   const parts = [`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">`];
   if (!baseRgb) parts.push(`<rect width="1024" height="1024" fill="${EARTH_BG}"/>`);
-  if (parkPaths.length) parts.push(`<path d="${parkPaths.join("")}" fill="${PARK_FILL}" fill-rule="evenodd"/>`);
-  if (waterPaths.length) parts.push(`<path d="${waterPaths.join("")}" fill="${WATER_FILL}" stroke="${WATER_FILL}" stroke-width="2.5" fill-rule="evenodd"/>`);
-  for (const [w, ds] of [...roadBuckets.entries()].sort((a, b) => a[0] - b[0])) {
-    parts.push(`<path d="${ds.join("")}" fill="none" stroke="${ROAD_STROKE}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`);
+
+  // 1. Parks & Forests (distinct colors + crisp borders + canopy tree clusters)
+  if (parkPaths.length) parts.push(`<path d="${parkPaths.join("")}" fill="${PARK_FILL}" stroke="${PARK_STROKE}" stroke-width="1.2" fill-rule="evenodd"/>`);
+  if (forestPaths.length) parts.push(`<path d="${forestPaths.join("")}" fill="${FOREST_FILL}" stroke="${FOREST_STROKE}" stroke-width="1.4" fill-rule="evenodd"/>`);
+  if (forestTreeDots.length) parts.push(`<g>${forestTreeDots.join("")}</g>`);
+
+  // 2. Water bodies & Canals (dark bank casing + vibrant cerulean fill + subtle inner water glint)
+  if (waterPolyPaths.length) {
+    const wp = waterPolyPaths.join("");
+    parts.push(`<path d="${wp}" fill="${WATER_FILL}" stroke="${WATER_BANK}" stroke-width="2.4" stroke-linejoin="round" fill-rule="evenodd"/>`);
   }
+  if (waterLineWide.length) {
+    const wl = waterLineWide.join("");
+    parts.push(`<path d="${wl}" fill="none" stroke="${WATER_BANK}" stroke-width="7.0" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${wl}" fill="none" stroke="${WATER_FILL}" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${wl}" fill="none" stroke="${WATER_GLINT}" stroke-width="1.0" stroke-dasharray="10,8" stroke-linecap="round"/>`);
+  }
+  if (waterLineThin.length) {
+    const wt = waterLineThin.join("");
+    parts.push(`<path d="${wt}" fill="none" stroke="${WATER_BANK}" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${wt}" fill="none" stroke="${WATER_FILL}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>`);
+  }
+
+  // 3. Multi-tier Roads & Rail (bottom to top: paths -> minor -> rail -> major -> highway)
+  if (roads.path.length) {
+    parts.push(`<path d="${roads.path.join("")}" fill="none" stroke="#635d52" stroke-width="1.3" stroke-dasharray="4,3" stroke-linecap="round"/>`);
+  }
+  if (roads.minor.length) {
+    const dm = roads.minor.join("");
+    parts.push(`<path d="${dm}" fill="none" stroke="#2c3038" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${dm}" fill="none" stroke="#6c727e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`);
+  }
+  if (roads.rail.length) {
+    const dr = roads.rail.join("");
+    parts.push(`<path d="${dr}" fill="none" stroke="#262220" stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${dr}" fill="none" stroke="#b0a698" stroke-width="1.4" stroke-dasharray="3,4"/>`);
+  }
+  if (roads.major.length) {
+    const dj = roads.major.join("");
+    parts.push(`<path d="${dj}" fill="none" stroke="#22262e" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${dj}" fill="none" stroke="#4f5664" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${dj}" fill="none" stroke="#cfd4dc" stroke-width="0.8" stroke-dasharray="6,6"/>`);
+  }
+  if (roads.highway.length) {
+    const dh = roads.highway.join("");
+    parts.push(`<path d="${dh}" fill="none" stroke="#1b1f26" stroke-width="8.2" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${dh}" fill="none" stroke="#3f4654" stroke-width="6.0" stroke-linecap="round" stroke-linejoin="round"/>`);
+    parts.push(`<path d="${dh}" fill="none" stroke="#f0c85a" stroke-width="1.2" stroke-dasharray="8,5"/>`);
+  }
+
   if (treeDots.length) parts.push(`<g>${treeDots.join("")}</g>`);
-  if (allBldPaths.length) parts.push(`<g transform="translate(3,3)" opacity="0.48"><path d="${allBldPaths.join("")}" fill="#3b3832" fill-rule="evenodd"/></g>`);
-  if (tallShadows.length) parts.push(`<path d="${tallShadows.join("")}" fill="#24272d" opacity="0.38" fill-rule="evenodd"/>`);
+
+  // 4. Buildings with 2.5D south-east drop shadow + distinct roof features (ridges, parapets, HVAC, skylights)
+  if (allBldPaths.length) parts.push(`<g transform="translate(3.5,3.5)" opacity="0.58"><path d="${allBldPaths.join("")}" fill="#2e2b26" fill-rule="evenodd"/></g>`);
   for (const [tone, ds] of bldBuckets.entries()) {
-    if (ds.length) parts.push(`<path d="${ds.join("")}" fill="${tone}" stroke="${BLD_STROKE}" stroke-width="1" stroke-linejoin="round" fill-rule="evenodd"/>`);
+    if (ds.length) parts.push(`<path d="${ds.join("")}" fill="${tone}" stroke="${BLD_STROKE}" stroke-width="1.0" stroke-linejoin="round" fill-rule="evenodd"/>`);
   }
-  // 2.5D extruded mid-rise & skyscraper towers in strict north-to-south painter's order
-  if (extrudedTowers.length) {
-    extrudedTowers.sort((a, b) => a.sortY - b.sortY);
-    for (const b of extrudedTowers) {
-      const e = b.extPx;
-      const isSkyscraper = b.h >= 40;
-      const roofTone = isSkyscraper ? hashToneFrom(TOWER_ROOF_TONES, b.gx, b.gy) : hashTone(b.gx, b.gy);
-      const wallLight = isSkyscraper ? "#b6c2ce" : "#d4c3b0";
-      const wallDark = isSkyscraper ? "#5f6e7e" : "#7b6d60";
-      const outer = b.rings[0];
-      let lightQuads = "", darkQuads = "", floorLines = "";
-      for (let i = 0; i < outer.length - 1; i++) {
-        const p1 = outer[i], p2 = outer[i + 1];
-        const dx = p2.x - p1.x, dy = p2.y - p1.y;
-        if (Math.hypot(dx, dy) < 1.2) continue;
-        const q = `M${p1.x.toFixed(1)},${p1.y.toFixed(1)}L${p2.x.toFixed(1)},${p2.y.toFixed(1)}L${p2.x.toFixed(1)},${(p2.y - e).toFixed(1)}L${p1.x.toFixed(1)},${(p1.y - e).toFixed(1)}Z`;
-        if (dx >= 0) lightQuads += q;
-        else darkQuads += q;
-        if (e >= 22) {
-          for (let fz = 8; fz < e - 4; fz += 8) {
-            floorLines += `M${p1.x.toFixed(1)},${(p1.y - fz).toFixed(1)}L${p2.x.toFixed(1)},${(p2.y - fz).toFixed(1)}`;
-          }
-        }
-      }
-      if (darkQuads) parts.push(`<path d="${darkQuads}" fill="${wallDark}" stroke="#232830" stroke-width="0.7" stroke-linejoin="round"/>`);
-      if (lightQuads) parts.push(`<path d="${lightQuads}" fill="${wallLight}" stroke="#232830" stroke-width="0.7" stroke-linejoin="round"/>`);
-      if (floorLines) parts.push(`<path d="${floorLines}" fill="none" stroke="#2c3440" stroke-width="0.5" opacity="0.45"/>`);
-      let roofD = "";
-      for (const r of b.rings) {
-        if (r.length < 3) continue;
-        roofD += `M${r[0].x.toFixed(1)},${(r[0].y - e).toFixed(1)}`;
-        for (let i = 1; i < r.length; i++) roofD += `L${r[i].x.toFixed(1)},${(r[i].y - e).toFixed(1)}`;
-        roofD += "Z";
-      }
-      if (roofD) parts.push(`<path d="${roofD}" fill="${roofTone}" stroke="${BLD_STROKE}" stroke-width="1.1" stroke-linejoin="round" fill-rule="evenodd"/>`);
-    }
+  if (roofParapetPaths.length) {
+    parts.push(`<path d="${roofParapetPaths.join("")}" fill="#000000" fill-opacity="0.14" stroke="#ffffff" stroke-opacity="0.32" stroke-width="0.9"/>`);
   }
+  if (roofHvacPaths.length) {
+    const hvac = roofHvacPaths.join("");
+    parts.push(`<g transform="translate(1.2,1.2)" opacity="0.45"><path d="${hvac}" fill="#1a1d24"/></g>`);
+    parts.push(`<path d="${hvac}" fill="#c8cdd4" stroke="#3a404c" stroke-width="0.8"/>`);
+  }
+  if (roofSkylightPaths.length) {
+    parts.push(`<path d="${roofSkylightPaths.join("")}" fill="#8fc6e0" stroke="#2e566e" stroke-width="0.7"/>`);
+  }
+  if (roofRidgePaths.length) {
+    const rr = roofRidgePaths.join("");
+    parts.push(`<path d="${rr}" fill="none" stroke="#1f1814" stroke-opacity="0.55" stroke-width="1.1" stroke-linecap="round"/>`);
+    parts.push(`<g transform="translate(-0.5,-0.5)"><path d="${rr}" fill="none" stroke="#fff4e0" stroke-opacity="0.48" stroke-width="0.7" stroke-linecap="round"/></g>`);
+  }
+
   parts.push("</svg>");
 
   const svgBuf = Buffer.from(parts.join(""));
@@ -656,12 +761,10 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const s3 = makeS3();
 
-  if (opts.deleteBaseTiles) {
-    await deletePrefixR2(s3, `tmp/base-tiles/${opts.city}/`);
-  }
+  if (opts.deleteBaseTiles) await deletePrefixR2(s3, `tmp/base-tiles/${opts.city}/`);
 
   const r2OutKey = `data/${opts.city}-2d/${opts.city}-proxyinput.pmtiles`;
-  if (!opts.force && opts.upload) {
+  if (!opts.force && opts.upload && !opts.z15Box) {
     const existing = await headObjectSize(s3, r2OutKey);
     if (existing > 100000) {
       console.log(`SKIP build: ${r2OutKey} already exists in R2 (${(existing / 1e6).toFixed(1)} MB)`);
@@ -680,10 +783,22 @@ async function main() {
   const pmOvertureBld = new PMTiles(new HttpsSource(OVERTURE_BUILDINGS_URL));
   const pmOvertureTrans = new PMTiles(new HttpsSource(OVERTURE_TRANSPORT_URL));
 
-  let z14List = satPath ? await listZ14FromSat(satPath) : [];
-  if (!z14List.length && opts.bbox) z14List = z14ListFromBbox(opts.bbox);
+  let z14List = [];
+  let z15Filter = null;
+  if (opts.z15Box) {
+    const [x0, y0, x1, y1] = opts.z15Box;
+    z15Filter = (x, y) => x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    const seen = new Set();
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const k = `${x >> 1}_${y >> 1}`;
+      if (!seen.has(k)) { seen.add(k); z14List.push({ x: x >> 1, y: y >> 1 }); }
+    }
+  } else {
+    z14List = satPath ? await listZ14FromSat(satPath) : [];
+    if (!z14List.length && opts.bbox) z14List = z14ListFromBbox(opts.bbox);
+  }
   if (!z14List.length) throw new Error(`No z14 tiles found for ${opts.city}`);
-  console.log(`Building ${opts.city}-proxyinput.pmtiles: ${z14List.length} z14 quads -> ${z14List.length * 4} z15 tiles`);
+  console.log(`Building ${opts.city}-proxyinput (v4): ${z14List.length} z14 quads`);
 
   const allTiles = [];
   const tileMap = new Map();
@@ -696,7 +811,9 @@ async function main() {
         z14x: x, z14y: y, pmBase, pmSat, pmOvertureBld, pmLocalBld, pmOvertureTrans, format: opts.format,
       });
       totalBlds += bldCount;
-      for (const t of outTiles) { allTiles.push(t); tileMap.set(`${t.x}_${t.y}`, t.data); }
+      for (const t of outTiles) {
+        if (!z15Filter || z15Filter(t.x, t.y)) { allTiles.push(t); tileMap.set(`${t.x}_${t.y}`, t.data); }
+      }
       done++;
       if (done % 250 === 0 || done === z14List.length) {
         console.log(`  [${opts.city}] ${done}/${z14List.length} quads (${allTiles.length} tiles, ${totalBlds} blds) in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
@@ -704,6 +821,17 @@ async function main() {
     }
   }
   await Promise.all(Array.from({ length: Math.min(opts.concurrency, z14List.length) }, () => worker()));
+
+  if (opts.z15Box && opts.outDir) {
+    fs.mkdirSync(opts.outDir, { recursive: true });
+    const [x0, y0, x1, y1] = opts.z15Box;
+    const comps = allTiles.map((t) => ({ input: t.data, left: (t.x - x0) * 512, top: (t.y - y0) * 512 }));
+    const stitchPath = path.join(opts.outDir, `${opts.city}-v4-3x3.png`);
+    await sharp({ create: { width: (x1 - x0 + 1) * 512, height: (y1 - y0 + 1) * 512, channels: 3, background: EARTH_BG } })
+      .composite(comps).png().toFile(stitchPath);
+    console.log(`WROTE preview: ${stitchPath}`);
+    return;
+  }
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const t of allTiles) {
@@ -719,15 +847,14 @@ async function main() {
     tileType: opts.format === "webp" ? 4 : 2,
     minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
     metadata: {
-      name: `${opts.city}-proxyinput`, format: opts.format, type: "baselayer", minzoom: "15", maxzoom: "15",
-      description: `Seamless orthographic z15 (512x512) proxy input from ${opts.city}.pmtiles + Overture (${OVERTURE_RELEASE})`,
+      name: `${opts.city}-proxyinput`, format: opts.format, type: "baselayer", minzoom: "15", maxzoom: "15", version: "v4",
+      description: `Seamless orthographic z15 (512x512) v4 proxy input with distinct water/canals/forests/parks/roads & urban roof features (${OVERTURE_RELEASE})`,
     },
   });
   const sample = allTiles[Math.floor(allTiles.length / 2)];
   const ver = await verifyPmtilesV3(outPath, { z: sample.z, x: sample.x, y: sample.y });
   console.log(`WROTE ${outPath}: ${(ver.fileSizeBytes / 1e6).toFixed(1)} MB, ${res.numTiles} tiles, ${res.numLeaves} leaves`);
 
-  // Save a center 3x3 visual verification stitch
   const cx = Math.floor((minX + maxX) / 2) - 1, cy = Math.floor((minY + maxY) / 2) - 1;
   const comps = [];
   for (let dy = 0; dy < 3; dy++) for (let dx = 0; dx < 3; dx++) {

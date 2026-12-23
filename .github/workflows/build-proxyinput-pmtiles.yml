@@ -1,0 +1,86 @@
+name: Build ProxyInput PMTiles & Clean R2 Base Tiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Optional comma-separated city slugs (empty = all cities in this repo)"
+        required: false
+        default: ""
+        type: string
+      delete_base_tiles:
+        description: "Delete old z14/z15 cells under tmp/base-tiles/<city>/ in R2"
+        required: false
+        default: true
+        type: boolean
+      force:
+        description: "Rebuild even if <city>-proxyinput.pmtiles already exists in R2"
+        required: false
+        default: false
+        type: boolean
+      concurrency:
+        description: "Parallel quad workers per job"
+        required: false
+        default: "12"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      cities_json: ${{ steps.make_plan.outputs.cities_json }}
+      has_cities: ${{ steps.make_plan.outputs.has_cities }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Plan city matrix
+        id: make_plan
+        run: |
+          node -e '
+            const fs = require("fs");
+            const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
+            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
+            const selected = filter.length ? all.filter(c => filter.includes(c.city)) : all;
+            const json = JSON.stringify(selected);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "cities_json=" + json + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_cities=" + (selected.length > 0 ? "true" : "false") + "\n");
+            console.log("Planned", selected.length, "cities:", selected.map(c => c.city).join(", "));
+          '
+
+  build:
+    needs: plan
+    if: ${{ needs.plan.outputs.has_cities == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        entry: ${{ fromJson(needs.plan.outputs.cities_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf @aws-sdk/client-s3
+      - name: Clean R2 z14/z15 cells & build proxyinput.pmtiles
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          ARGS="--city ${{ matrix.entry.city }} --bbox ${{ matrix.entry.bbox }} --concurrency ${{ inputs.concurrency }} --format webp --upload"
+          if [ "${{ inputs.delete_base_tiles }}" = "true" ]; then
+            ARGS="${ARGS} --delete-base-tiles"
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS="${ARGS} --force"
+          fi
+          node --dns-result-order=ipv4first scripts/build_proxyinput_pmtiles.mjs ${ARGS}

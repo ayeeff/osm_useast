@@ -43,6 +43,7 @@ const OVERTURE_TRANSPORT_URL =
   `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${OVERTURE_RELEASE}/transportation.pmtiles`;
 
 const ROOF_TONES = ["#d2603e", "#546072", "#d8a252"];
+const TOWER_ROOF_TONES = ["#7c90a4", "#9aa5b0", "#b8a894", "#63778c"];
 const EARTH_BG = "#c8c0b0";
 const PARK_FILL = "#9eb585";
 const WATER_FILL = "#4c8ca8";
@@ -262,10 +263,14 @@ function lineToSvgPath(lines, ox, oy, scale) {
   return d;
 }
 
-function hashTone(gx, gy) {
+function hashToneFrom(arr, gx, gy) {
   const qx = Math.round(gx / 8), qy = Math.round(gy / 8);
   const h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663)) >>> 0;
-  return ROOF_TONES[h % ROOF_TONES.length];
+  return arr[h % arr.length];
+}
+
+function hashTone(gx, gy) {
+  return hashToneFrom(ROOF_TONES, gx, gy);
 }
 
 function roadWidth(props) {
@@ -372,25 +377,44 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
 
   let bldCount = 0;
   const gOx = z14x * 1024, gOy = z14y * 1024;
-  const addBldLayer = (bLayer) => {
+  const extrudedTowers = []; // { rings, h, extPx, sortY, gx, gy }
+  const tallShadows = [];
+  const addBldLayer = (bLayer, oyPx = 0) => {
     const sc = 1024 / bLayer.extent;
     for (let i = 0; i < bLayer.length; i++) {
       const f = bLayer.feature(i); if (f.type !== 3) continue;
       const geom = f.loadGeometry(); if (!geom.length || geom[0].length < 3) continue;
+      const props = f.properties || {};
+      const h = Number(props.height) || (Number(props.num_floors) ? Number(props.num_floors) * 3.5 : 0);
+      const extPx = h >= 8 ? Math.min(160, Math.round(h * 0.65)) : 0;
+      // From southern neighbor tile (oyPx === 1024), only include extruded towers that reach up into [0..1024]
+      if (oyPx > 0 && extPx === 0) continue;
       let sx = 0, sy = 0, bx0 = 1e9, by0 = 1e9, bx1 = -1e9, by1 = -1e9;
-      const r0 = geom[0];
-      for (let k = 0; k < r0.length; k++) {
-        const px = r0[k].x * sc, py = r0[k].y * sc;
-        sx += px; sy += py;
+      const rings = geom.map((r) => r.map((pt) => {
+        const px = pt.x * sc, py = oyPx + pt.y * sc;
         if (px < bx0) bx0 = px; if (px > bx1) bx1 = px;
         if (py < by0) by0 = py; if (py > by1) by1 = py;
-      }
-      const d = ringToSvgPath(geom, 0, 0, sc);
-      if (d) {
-        bldBuckets.get(hashTone(gOx + sx / r0.length, gOy + sy / r0.length)).push(d);
-        allBldPaths.push(d);
-        bldBoxes.push([bx0, by0, bx1, by1]);
-        bldCount++;
+        return { x: px, y: py };
+      }));
+      if (oyPx > 0 && by0 - extPx > 1030) continue;
+      const r0 = rings[0];
+      for (let k = 0; k < r0.length; k++) { sx += r0[k].x; sy += r0[k].y; }
+      const gx = gOx + sx / r0.length, gy = gOy + sy / r0.length;
+      if (extPx > 0) {
+        extrudedTowers.push({ rings, h, extPx, sortY: by1, gx, gy });
+        if (oyPx === 0) {
+          bldBoxes.push([bx0, by0, bx1, by1]);
+          tallShadows.push(ringToSvgPath(geom, Math.max(4, extPx * 0.45), Math.max(3, extPx * 0.25), sc));
+          bldCount++;
+        }
+      } else {
+        const d = ringToSvgPath(geom, 0, 0, sc);
+        if (d) {
+          bldBuckets.get(hashTone(gx, gy)).push(d);
+          allBldPaths.push(d);
+          bldBoxes.push([bx0, by0, bx1, by1]);
+          bldCount++;
+        }
       }
     }
   };
@@ -399,13 +423,20 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
   if (ovTile && ovTile.data.byteLength > 0) {
     const vt = decodeMvt(ovTile.data);
     const bLayer = vt.layers.building || vt.layers.buildings || Object.values(vt.layers)[0];
-    if (bLayer) addBldLayer(bLayer);
+    if (bLayer) addBldLayer(bLayer, 0);
+    // Include tall towers from southern z14 neighbor that extrude upward into this quad (0.0px seam error)
+    const ovSouth = await pmOvertureBld.getZxy(14, z14x, z14y + 1).catch(() => null);
+    if (ovSouth && ovSouth.data.byteLength > 0) {
+      const vtS = decodeMvt(ovSouth.data);
+      const bLayerS = vtS.layers.building || vtS.layers.buildings || Object.values(vtS.layers)[0];
+      if (bLayerS) addBldLayer(bLayerS, 1024);
+    }
   } else if (pmLocalBld) {
     const lt = await pmLocalBld.getZxy(14, z14x, z14y).catch(() => null);
     if (lt && lt.data.byteLength > 0) {
       const vt = decodeMvt(lt.data);
       const bLayer = vt.layers.building || Object.values(vt.layers)[0];
-      if (bLayer) addBldLayer(bLayer);
+      if (bLayer) addBldLayer(bLayer, 0);
     }
   }
 
@@ -528,9 +559,47 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
     parts.push(`<path d="${ds.join("")}" fill="none" stroke="${ROAD_STROKE}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`);
   }
   if (treeDots.length) parts.push(`<g>${treeDots.join("")}</g>`);
-  if (allBldPaths.length) parts.push(`<g transform="translate(3,3)" opacity="0.55"><path d="${allBldPaths.join("")}" fill="#3b3832" fill-rule="evenodd"/></g>`);
+  if (allBldPaths.length) parts.push(`<g transform="translate(3,3)" opacity="0.48"><path d="${allBldPaths.join("")}" fill="#3b3832" fill-rule="evenodd"/></g>`);
+  if (tallShadows.length) parts.push(`<path d="${tallShadows.join("")}" fill="#24272d" opacity="0.38" fill-rule="evenodd"/>`);
   for (const [tone, ds] of bldBuckets.entries()) {
     if (ds.length) parts.push(`<path d="${ds.join("")}" fill="${tone}" stroke="${BLD_STROKE}" stroke-width="1" stroke-linejoin="round" fill-rule="evenodd"/>`);
+  }
+  // 2.5D extruded mid-rise & skyscraper towers in strict north-to-south painter's order
+  if (extrudedTowers.length) {
+    extrudedTowers.sort((a, b) => a.sortY - b.sortY);
+    for (const b of extrudedTowers) {
+      const e = b.extPx;
+      const isSkyscraper = b.h >= 40;
+      const roofTone = isSkyscraper ? hashToneFrom(TOWER_ROOF_TONES, b.gx, b.gy) : hashTone(b.gx, b.gy);
+      const wallLight = isSkyscraper ? "#b6c2ce" : "#d4c3b0";
+      const wallDark = isSkyscraper ? "#5f6e7e" : "#7b6d60";
+      const outer = b.rings[0];
+      let lightQuads = "", darkQuads = "", floorLines = "";
+      for (let i = 0; i < outer.length - 1; i++) {
+        const p1 = outer[i], p2 = outer[i + 1];
+        const dx = p2.x - p1.x, dy = p2.y - p1.y;
+        if (Math.hypot(dx, dy) < 1.2) continue;
+        const q = `M${p1.x.toFixed(1)},${p1.y.toFixed(1)}L${p2.x.toFixed(1)},${p2.y.toFixed(1)}L${p2.x.toFixed(1)},${(p2.y - e).toFixed(1)}L${p1.x.toFixed(1)},${(p1.y - e).toFixed(1)}Z`;
+        if (dx >= 0) lightQuads += q;
+        else darkQuads += q;
+        if (e >= 22) {
+          for (let fz = 8; fz < e - 4; fz += 8) {
+            floorLines += `M${p1.x.toFixed(1)},${(p1.y - fz).toFixed(1)}L${p2.x.toFixed(1)},${(p2.y - fz).toFixed(1)}`;
+          }
+        }
+      }
+      if (darkQuads) parts.push(`<path d="${darkQuads}" fill="${wallDark}" stroke="#232830" stroke-width="0.7" stroke-linejoin="round"/>`);
+      if (lightQuads) parts.push(`<path d="${lightQuads}" fill="${wallLight}" stroke="#232830" stroke-width="0.7" stroke-linejoin="round"/>`);
+      if (floorLines) parts.push(`<path d="${floorLines}" fill="none" stroke="#2c3440" stroke-width="0.5" opacity="0.45"/>`);
+      let roofD = "";
+      for (const r of b.rings) {
+        if (r.length < 3) continue;
+        roofD += `M${r[0].x.toFixed(1)},${(r[0].y - e).toFixed(1)}`;
+        for (let i = 1; i < r.length; i++) roofD += `L${r[i].x.toFixed(1)},${(r[i].y - e).toFixed(1)}`;
+        roofD += "Z";
+      }
+      if (roofD) parts.push(`<path d="${roofD}" fill="${roofTone}" stroke="${BLD_STROKE}" stroke-width="1.1" stroke-linejoin="round" fill-rule="evenodd"/>`);
+    }
   }
   parts.push("</svg>");
 

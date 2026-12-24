@@ -633,15 +633,16 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
   const parts = [`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">`];
   if (!baseRgb) parts.push(`<rect width="1024" height="1024" fill="${EARTH_BG}"/>`);
 
-  // 1. Parks & Forests (distinct colors + crisp borders + canopy tree clusters)
-  if (parkPaths.length) parts.push(`<path d="${parkPaths.join("")}" fill="${PARK_FILL}" stroke="${PARK_STROKE}" stroke-width="1.2" fill-rule="evenodd"/>`);
-  if (forestPaths.length) parts.push(`<path d="${forestPaths.join("")}" fill="${FOREST_FILL}" stroke="${FOREST_STROKE}" stroke-width="1.4" fill-rule="evenodd"/>`);
+  // 1. Parks & Forests (nonzero preserves MVT winding holes without XOR-canceling overlapping z15 buffers)
+  if (parkPaths.length) parts.push(`<path d="${parkPaths.join("")}" fill="${PARK_FILL}" stroke="${PARK_STROKE}" stroke-width="1.2" fill-rule="nonzero"/>`);
+  if (forestPaths.length) parts.push(`<path d="${forestPaths.join("")}" fill="${FOREST_FILL}" stroke="${FOREST_STROKE}" stroke-width="1.4" fill-rule="nonzero"/>`);
   if (forestTreeDots.length) parts.push(`<g>${forestTreeDots.join("")}</g>`);
 
-  // 2. Water bodies & Canals (dark bank casing + vibrant cerulean fill + subtle inner water glint)
+  // 2. Water bodies & Canals: nonzero fill prevents overlapping z15 ocean/river polygons from XOR-canceling
   if (waterPolyPaths.length) {
     const wp = waterPolyPaths.join("");
-    parts.push(`<path d="${wp}" fill="${WATER_FILL}" stroke="${WATER_BANK}" stroke-width="2.4" stroke-linejoin="round" fill-rule="evenodd"/>`);
+    parts.push(`<path d="${wp}" fill="${WATER_BANK}" stroke="${WATER_BANK}" stroke-width="3.0" stroke-linejoin="round" fill-rule="nonzero"/>`);
+    parts.push(`<path d="${wp}" fill="${WATER_FILL}" stroke="none" fill-rule="nonzero"/>`);
   }
   if (waterLineWide.length) {
     const wl = waterLineWide.join("");

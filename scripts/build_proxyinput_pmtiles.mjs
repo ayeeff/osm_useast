@@ -340,7 +340,8 @@ function addRoofFeatures(pts, bx0, by0, bx1, by1, h, roofRidgePaths, roofParapet
 }
 
 async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocalBld, pmOvertureTrans, format }) {
-  const forestPaths = [], parkPaths = [], waterPolyPaths = [], waterLineWide = [], waterLineThin = [];
+  const quadPolys = [[], [], [], []]; // per-quadrant clipped { type: 'forest'|'park'|'water', d }
+  const waterLineWide = [], waterLineThin = [];
   const roads = { highway: [], major: [], minor: [], path: [], rail: [] };
   const minorRoadLines = [], allRoadLines = [], bldBoxes = [], allBldPaths = [];
   const bldBuckets = new Map([...SMALL_ROOF_TONES, ...LARGE_ROOF_TONES].map((c) => [c, []]));
@@ -351,6 +352,7 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
   if (pmBase) {
     for (let dy = 0; dy < 2; dy++) {
       for (let dx = 0; dx < 2; dx++) {
+        const qIdx = dy * 2 + dx;
         const x15 = z14x * 2 + dx, y15 = z14y * 2 + dy;
         let t = await pmBase.getZxy(15, x15, y15);
         let zUsed = 15;
@@ -359,6 +361,7 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
         const vt = decodeMvt(t.data);
         const fx = zUsed === 15 ? dx * 512 : 0, fy = zUsed === 15 ? dy * 512 : 0;
         const span = zUsed === 15 ? 512 : 1024;
+        const targetPolyIdx = zUsed === 14 ? -1 : qIdx;
 
         for (const lname of ["landcover", "landuse"]) {
           const layer = vt.layers[lname]; if (!layer) continue;
@@ -370,8 +373,9 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
               const geom = f.loadGeometry();
               const d = ringToSvgPath(geom, fx, fy, sc);
               if (d) {
-                forestPaths.push(d);
-                // Add deterministic canopy tree clusters inside vector forest bbox
+                if (targetPolyIdx === -1) { for (let q = 0; q < 4; q++) quadPolys[q].push({ type: "forest", d }); }
+                else quadPolys[targetPolyIdx].push({ type: "forest", d });
+                // Organic multi-scale clustered forest canopies (no rigid polka-dot grid)
                 const r0 = geom[0];
                 if (r0 && r0.length >= 3) {
                   const fPts = r0.map((pt) => ({ x: fx + pt.x * sc, y: fy + pt.y * sc }));
@@ -380,18 +384,30 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
                     if (pt.x < x0) x0 = pt.x; if (pt.x > x1) x1 = pt.x;
                     if (pt.y < y0) y0 = pt.y; if (pt.y > y1) y1 = pt.y;
                   }
-                  const step = 22;
-                  const gx0 = Math.max(4, Math.ceil(x0 / step) * step), gx1 = Math.min(1020, x1);
-                  const gy0 = Math.max(4, Math.ceil(y0 / step) * step), gy1 = Math.min(1020, y1);
-                  if ((gx1 - gx0) * (gy1 - gy0) < 400000) {
+                  const step = 28;
+                  const gx0 = Math.max(0, Math.floor(x0 / step) * step), gx1 = Math.min(1024, x1);
+                  const gy0 = Math.max(0, Math.floor(y0 / step) * step), gy1 = Math.min(1024, y1);
+                  if ((gx1 - gx0) * (gy1 - gy0) < 420000) {
+                    const shades = ["#2e5922", "#3a6b2b", "#497d36"];
                     for (let ty = gy0; ty <= gy1; ty += step) {
                       for (let tx = gx0; tx <= gx1; tx += step) {
                         const hh = hashInt(z14x * 1024 + tx, z14y * 1024 + ty);
+                        // Skip ~25% for natural glades & clearings
                         if ((hh & 3) === 0) continue;
-                        const jx = tx + ((hh % 9) - 4), jy = ty + (((hh >> 3) % 9) - 4);
+                        const jx = tx + ((hh % 25) - 12);
+                        const jy = ty + (((hh >> 5) % 25) - 12);
                         if (!pointInRing(jx, jy, fPts)) continue;
-                        const rad = 5.5 + (hh % 4);
-                        forestTreeDots.push(`<circle cx="${jx.toFixed(1)}" cy="${jy.toFixed(1)}" r="${rad}" fill="#3c6e2f" stroke="#284c1e" stroke-width="0.9"/>`);
+                        const rad = 5.5 + ((hh >> 10) % 7); // 5.5..11.5px varied canopy crowns
+                        const shade = shades[(hh >> 14) % 3];
+                        // Subtle shadow + organic crown (no harsh dark ring)
+                        forestTreeDots.push(`<circle cx="${(jx + 1.5).toFixed(1)}" cy="${(jy + 1.5).toFixed(1)}" r="${rad.toFixed(1)}" fill="#23421b" fill-opacity="0.38"/>`);
+                        forestTreeDots.push(`<circle cx="${jx.toFixed(1)}" cy="${jy.toFixed(1)}" r="${rad.toFixed(1)}" fill="${shade}" fill-opacity="0.88"/>`);
+                        // Occasional satellite sub-canopy lobe to break circular symmetry
+                        if (hh & 16) {
+                          const lx = jx + (((hh >> 3) % 9) - 4), ly = jy + (((hh >> 7) % 9) - 4);
+                          const lr = rad * 0.65;
+                          forestTreeDots.push(`<circle cx="${lx.toFixed(1)}" cy="${ly.toFixed(1)}" r="${lr.toFixed(1)}" fill="${shades[((hh >> 14) + 1) % 3]}" fill-opacity="0.85"/>`);
+                        }
                       }
                     }
                   }
@@ -399,7 +415,10 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
               }
             } else if (PARK_KINDS.has(k)) {
               const d = ringToSvgPath(f.loadGeometry(), fx, fy, sc);
-              if (d) parkPaths.push(d);
+              if (d) {
+                if (targetPolyIdx === -1) { for (let q = 0; q < 4; q++) quadPolys[q].push({ type: "park", d }); }
+                else quadPolys[targetPolyIdx].push({ type: "park", d });
+              }
             }
           }
         }
@@ -412,7 +431,10 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
             const wk = String(f.properties.kind || f.properties.kind_detail || "");
             if (f.type === 3) {
               const d = ringToSvgPath(geom, fx, fy, sc);
-              if (d) waterPolyPaths.push(d);
+              if (d) {
+                if (targetPolyIdx === -1) { for (let q = 0; q < 4; q++) quadPolys[q].push({ type: "water", d }); }
+                else quadPolys[targetPolyIdx].push({ type: "water", d });
+              }
             } else if (f.type === 2) {
               const d = lineToSvgPath(geom, fx, fy, sc);
               if (d) {
@@ -629,20 +651,26 @@ async function renderZ14Quad({ z14x, z14y, pmBase, pmSat, pmOvertureBld, pmLocal
     }
   }
 
-  // Assemble layered SVG with distinct water, canals, forests, parks, roads, and urban roof features
+  // Assemble layered SVG with quadrant-clipped polygon layers (zero MVT buffer overlap/XOR seams)
   const parts = [`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">`];
+  parts.push(`<defs><clipPath id="q0"><rect x="0" y="0" width="512.5" height="512.5"/></clipPath><clipPath id="q1"><rect x="511.5" y="0" width="512.5" height="512.5"/></clipPath><clipPath id="q2"><rect x="0" y="511.5" width="512.5" height="512.5"/></clipPath><clipPath id="q3"><rect x="511.5" y="511.5" width="512.5" height="512.5"/></clipPath></defs>`);
   if (!baseRgb) parts.push(`<rect width="1024" height="1024" fill="${EARTH_BG}"/>`);
 
-  // 1. Parks & Forests (nonzero preserves MVT winding holes without XOR-canceling overlapping z15 buffers)
-  if (parkPaths.length) parts.push(`<path d="${parkPaths.join("")}" fill="${PARK_FILL}" stroke="${PARK_STROKE}" stroke-width="1.2" fill-rule="nonzero"/>`);
-  if (forestPaths.length) parts.push(`<path d="${forestPaths.join("")}" fill="${FOREST_FILL}" stroke="${FOREST_STROKE}" stroke-width="1.4" fill-rule="nonzero"/>`);
+  // 1. Parks & Forests (quadrant-clipped, stroke-free flat fills, nonzero winding -> zero internal tile seams)
+  for (let q = 0; q < 4; q++) {
+    const pDs = quadPolys[q].filter((x) => x.type === "park").map((x) => x.d);
+    if (pDs.length) parts.push(`<g clip-path="url(#q${q})"><path d="${pDs.join("")}" fill="${PARK_FILL}" stroke="none" fill-rule="nonzero"/></g>`);
+  }
+  for (let q = 0; q < 4; q++) {
+    const fDs = quadPolys[q].filter((x) => x.type === "forest").map((x) => x.d);
+    if (fDs.length) parts.push(`<g clip-path="url(#q${q})"><path d="${fDs.join("")}" fill="${FOREST_FILL}" stroke="none" fill-rule="nonzero"/></g>`);
+  }
   if (forestTreeDots.length) parts.push(`<g>${forestTreeDots.join("")}</g>`);
 
-  // 2. Water bodies & Canals: nonzero fill prevents overlapping z15 ocean/river polygons from XOR-canceling
-  if (waterPolyPaths.length) {
-    const wp = waterPolyPaths.join("");
-    parts.push(`<path d="${wp}" fill="${WATER_BANK}" stroke="${WATER_BANK}" stroke-width="3.0" stroke-linejoin="round" fill-rule="nonzero"/>`);
-    parts.push(`<path d="${wp}" fill="${WATER_FILL}" stroke="none" fill-rule="nonzero"/>`);
+  // 2. Water bodies & Canals (quadrant-clipped, stroke-free nonzero fill -> zero beige strips or + crosses across lakes/oceans)
+  for (let q = 0; q < 4; q++) {
+    const wDs = quadPolys[q].filter((x) => x.type === "water").map((x) => x.d);
+    if (wDs.length) parts.push(`<g clip-path="url(#q${q})"><path d="${wDs.join("")}" fill="${WATER_FILL}" stroke="none" fill-rule="nonzero"/></g>`);
   }
   if (waterLineWide.length) {
     const wl = waterLineWide.join("");
@@ -848,8 +876,8 @@ async function main() {
     tileType: opts.format === "webp" ? 4 : 2,
     minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
     metadata: {
-      name: `${opts.city}-proxyinput`, format: opts.format, type: "baselayer", minzoom: "15", maxzoom: "15", version: "v4",
-      description: `Seamless orthographic z15 (512x512) v4 proxy input with distinct water/canals/forests/parks/roads & urban roof features (${OVERTURE_RELEASE})`,
+      name: `${opts.city}-proxyinput`, format: opts.format, type: "baselayer", minzoom: "15", maxzoom: "15", version: "v5",
+      description: `Seamless orthographic z15 (512x512) v5 proxy input (quadrant-clipped nonzero water/parks/forests, organic canopy clusters, urban roof features) (${OVERTURE_RELEASE})`,
     },
   });
   const sample = allTiles[Math.floor(allTiles.length / 2)];

@@ -94,17 +94,28 @@ async function headObjectSize(s3, key) {
 
 async function tryDownloadR2(s3, key, localPath) {
   if (fs.existsSync(localPath) && fs.statSync(localPath).size > 1000) return localPath;
-  try {
-    fs.mkdirSync(path.dirname(localPath), { recursive: true });
-    const r = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
-    const buf = Buffer.from(await r.Body.transformToByteArray());
-    fs.writeFileSync(localPath, buf);
-    console.log(`downloaded ${key} (${(buf.length / 1e6).toFixed(1)} MB)`);
-    return localPath;
-  } catch (err) {
-    console.log(`missing R2 ${key}: ${err.name || err.message}`);
-    return null;
+  fs.mkdirSync(path.dirname(localPath), { recursive: true });
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const r = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+      const buf = Buffer.from(await r.Body.transformToByteArray());
+      fs.writeFileSync(localPath, buf);
+      console.log(`downloaded ${key} (${(buf.length / 1e6).toFixed(1)} MB)`);
+      return localPath;
+    } catch (err) {
+      const status = err && err.$metadata ? err.$metadata.httpStatusCode : 0;
+      const name = (err && err.name) || "";
+      if (status === 404 || name === "NoSuchKey" || name === "NotFound") {
+        console.log(`missing R2 ${key}: not found`);
+        return null;
+      }
+      lastErr = err;
+      console.log(`R2 download error for ${key} (attempt ${attempt + 1}/5): ${name || (err && err.message) || err}`);
+      await new Promise((res) => setTimeout(res, 1500 * (attempt + 1)));
+    }
   }
+  throw new Error(`failed to download R2 ${key} after 5 attempts: ${lastErr && (lastErr.name || lastErr.message)}`);
 }
 
 async function uploadFileR2(s3, filePath, key, contentType) {

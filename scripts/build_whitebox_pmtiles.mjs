@@ -1,0 +1,685 @@
+#!/usr/bin/env node
+/**
+ * build_whitebox_pmtiles.mjs
+ *
+ * Deterministic axonometric "whitebox" PMTiles builder: for one city, reads
+ * data/<city>-2d/<city>-proxyinput.pmtiles (z15 512px painted proxy raster) and
+ * writes data/<city>-2d/<city>-whitebox.pmtiles with the same z14->2x2 z15 layout.
+ * Every z14 quad of the proxy archive is rendered as a 1024px orthographic iso3d
+ * view (bearing -15 deg, pitch 58 deg) and split into 4 z15 (512px) WebP quadrants:
+ *   - ground: the proxy raster's cleaned top-down cells (roof-tone pixels outside
+ *     Overture footprints scrubbed to earth, or extruded as infill boxes);
+ *   - buildings: Overture 'building' footprints with height / num_floors / pseudo height,
+ *     charcoal walls lit from WSW, painted roof colour sampled from the proxy raster
+ *     (1:1 tone parity) or hash fallback, #1b1713 ink edges, and a narrow (--gap)
+ *     ground-coloured seam around each footprint so dense neighbours read as separate.
+ *
+ *   node build_whitebox_pmtiles.mjs --city cairo --upload
+ *     [--force] [--concurrency 6] [--quality 82] [--gap 2.2]
+ *     [--work-dir work/whitebox] [--limit N] [--only z14_x_y]
+ *     [--proxyinput local.pmtiles] [--local-buildings buildings.pmtiles]
+ *     [--overture-url URL]
+ */
+import fs from "node:fs";
+import path from "node:path";
+import https from "node:https";
+import sharp from "sharp";
+import { PMTiles, tileIdToZxy } from "pmtiles";
+import { VectorTile } from "@mapbox/vector-tile";
+import Pbf from "pbf";
+import {
+  S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand,
+  CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand,
+} from "@aws-sdk/client-s3";
+import { PmtilesSpoolWriter } from "./lib/pmtiles_v3_spool_writer.mjs";
+
+const WB_PROFILE = process.env.WB_PROFILE === "1";
+const PROF = {};
+const profAdd = (k, ms) => { PROF[k] = (PROF[k] || 0) + ms; };
+const tnow = () => Number(process.hrtime.bigint() / 1000000n);
+
+const BUCKET = process.env.R2_BUCKET || "globe";
+const OVERTURE_RELEASE = process.env.OVERTURE_RELEASE || "2026-12-16.0";
+const OVERTURE_BUILDINGS_URL = process.env.OVERTURE_BUILDINGS_PMTILES ||
+  `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${OVERTURE_RELEASE}/buildings.pmtiles`;
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 24 });
+
+function parseArgs(argv) {
+  const out = {
+    city: "", workDir: "work/whitebox", concurrency: 6, quality: 82, gap: 2.2,
+    upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", localBuildings: "",
+    overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--city") out.city = argv[++i];
+    else if (a === "--work-dir") out.workDir = argv[++i];
+    else if (a === "--concurrency") out.concurrency = Math.max(1, Number(argv[++i]) || 6);
+    else if (a === "--quality") out.quality = Math.max(40, Math.min(100, Number(argv[++i]) || 82));
+    else if (a === "--gap") out.gap = Math.max(0, Number(argv[++i]));
+    else if (a === "--upload") out.upload = true;
+    else if (a === "--force") out.force = true;
+    else if (a === "--limit") out.limit = Math.max(0, Number(argv[++i]) || 0);
+    else if (a === "--only") out.only = argv[++i];
+    else if (a === "--z14-box") out.z14box = argv[++i].split(",").map(Number);
+    else if (a === "--proxyinput") out.proxyinput = argv[++i];
+    else if (a === "--local-buildings") out.localBuildings = argv[++i];
+    else if (a === "--overture-url") out.overtureUrl = argv[++i];
+    else if (a === "--no-infills") out.noInfills = true;
+  }
+  if (!out.city) throw new Error("--city <slug> required");
+  return out;
+}
+
+function makeS3() {
+  const g = (...k) => { for (const x of k) if (process.env[x]) return process.env[x].trim(); return ""; };
+  const id = g("CF_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID", "R2_DATALAKE_ACCOUNT_ID");
+  const ak = g("R2_ACCESS_KEY_ID", "R2_DATALAKE_ACCESS_KEY_ID");
+  const sk = g("R2_SECRET_ACCESS_KEY", "R2_DATALAKE_SECRET_ACCESS_KEY");
+  if (!id || !ak || !sk) throw new Error("Missing CF_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY");
+  return new S3Client({
+    region: "auto",
+    endpoint: `https://${id}.r2.cloudflarestorage.com`,
+    forcePathStyle: true,
+    credentials: { accessKeyId: ak, secretAccessKey: sk },
+  });
+}
+
+async function headObjectSize(s3, key) {
+  try { const r = await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); return Number(r.ContentLength || 0); } catch { return 0; }
+}
+
+async function tryDownloadR2(s3, key, localPath) {
+  if (fs.existsSync(localPath) && fs.statSync(localPath).size > 1000) return localPath;
+  try {
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    const r = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    const buf = Buffer.from(await r.Body.transformToByteArray());
+    fs.writeFileSync(localPath, buf);
+    console.log(`downloaded ${key} (${(buf.length / 1e6).toFixed(1)} MB)`);
+    return localPath;
+  } catch (err) {
+    console.log(`missing R2 ${key}: ${err.name || err.message}`);
+    return null;
+  }
+}
+
+async function uploadFileR2(s3, filePath, key, contentType) {
+  const stat = fs.statSync(filePath);
+  const partSize = 16 * 1024 * 1024;
+  if (stat.size <= partSize) {
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: fs.readFileSync(filePath), ContentType: contentType }));
+    console.log(`UPLOADED R2: ${BUCKET}/${key} (${(stat.size / 1e6).toFixed(1)} MB)`);
+    return;
+  }
+  const { UploadId } = await s3.send(new CreateMultipartUploadCommand({ Bucket: BUCKET, Key: key, ContentType: contentType }));
+  const totalParts = Math.ceil(stat.size / partSize);
+  const fd = fs.openSync(filePath, "r");
+  const parts = new Array(totalParts);
+  try {
+    let nextPart = 0;
+    async function upWorker() {
+      while (nextPart < totalParts) {
+        const pIdx = nextPart++;
+        const offset = pIdx * partSize;
+        const len = Math.min(partSize, stat.size - offset);
+        const buf = Buffer.alloc(len);
+        fs.readSync(fd, buf, 0, len, offset);
+        let res;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try { res = await s3.send(new UploadPartCommand({ Bucket: BUCKET, Key: key, UploadId, PartNumber: pIdx + 1, Body: buf })); break; }
+          catch (err) { if (attempt === 3) throw err; await new Promise((r) => setTimeout(r, 600 * (attempt + 1))); }
+        }
+        parts[pIdx] = { ETag: res.ETag, PartNumber: pIdx + 1 };
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(4, totalParts) }, () => upWorker()));
+    await s3.send(new CompleteMultipartUploadCommand({ Bucket: BUCKET, Key: key, UploadId, MultipartUpload: { Parts: parts } }));
+  } catch (err) {
+    await s3.send(new AbortMultipartUploadCommand({ Bucket: BUCKET, Key: key, UploadId })).catch(() => {});
+    throw err;
+  } finally { fs.closeSync(fd); }
+  console.log(`UPLOADED R2: ${BUCKET}/${key} (${(stat.size / 1e6).toFixed(1)} MB, ${totalParts} parts)`);
+}
+
+class FdSource {
+  constructor(p) { this.p = p; this.fd = fs.openSync(p, "r"); }
+  getKey() { return this.p; }
+  async getBytes(o, l) {
+    const b = Buffer.alloc(l);
+    const n = fs.readSync(this.fd, b, 0, l, o);
+    return { data: b.buffer.slice(b.byteOffset, b.byteOffset + n) };
+  }
+}
+class HttpsSource {
+  constructor(url) { this.url = url; }
+  getKey() { return this.url; }
+  getBytes(offset, length) {
+    return new Promise((resolve, reject) => {
+      const attempt = (n) => {
+        const req = https.get(this.url, { agent: httpsAgent, headers: { Range: `bytes=${offset}-${offset + length - 1}` }, timeout: 25000 }, (res) => {
+          if ((res.statusCode >= 500 || res.statusCode === 429) && n < 5) { res.resume(); return setTimeout(() => attempt(n + 1), 600 * (n + 1)); }
+          const chunks = [];
+          res.on("data", (d) => chunks.push(d));
+          res.on("end", () => { const b = Buffer.concat(chunks); resolve({ data: b.buffer.slice(b.byteOffset, b.byteOffset + b.length) }); });
+          res.on("error", (err) => (n < 5 ? setTimeout(() => attempt(n + 1), 600 * (n + 1)) : reject(err)));
+        });
+        req.on("timeout", () => req.destroy(new Error("timeout")));
+        req.on("error", (err) => (n < 5 ? setTimeout(() => attempt(n + 1), 600 * (n + 1)) : reject(err)));
+      };
+      attempt(0);
+    });
+  }
+}
+
+// ---------------- renderer constants (same as whitebox-proto v2) ----------------
+const CAM = { azimuthDeg: -15, pitchDeg: 58, viewHeightFactor: 1.0352 };
+const B = CAM.azimuthDeg * Math.PI / 180;
+const TH = CAM.pitchDeg * Math.PI / 180;
+const f = { x: Math.sin(B), y: Math.cos(B) };
+const r = { x: Math.cos(B), y: -Math.sin(B) };
+const camDir = { x: -f.x, y: -f.y };
+const LIGHT = { x: -0.78, y: -0.62 };
+{ const l = Math.hypot(LIGHT.x, LIGHT.y); LIGHT.x /= l; LIGHT.y /= l; }
+const ROOF_SMALL = ["#d65c3a", "#4f5d73", "#d9a44e", "#b8524c"];
+const ROOF_LARGE = ["#7c8694", "#5c6878", "#948c80", "#c28f52"];
+const ROOF_PALETTE = [...ROOF_SMALL, ...ROOF_LARGE];
+const INK = "#1b1713";
+const BG = [185, 177, 160];
+const EARTH = [200, 192, 176];
+const GAP_COLOR = "rgb(" + EARTH.join(",") + ")";
+const WALL_LEVELS = 8;
+const ROOF_TONES = [[214, 92, 58], [79, 93, 115], [217, 164, 78], [184, 82, 76], [124, 134, 148], [92, 104, 120], [148, 140, 128], [194, 143, 82]];
+const ROOF_TOL = 42;
+const MIN_BLOB_PX = 8;
+const wallRgb = (t) => { const lo = [48, 45, 41], hi = [104, 98, 88]; return lo.map((v, i) => Math.round(v + (hi[i] - v) * t)); };
+const footprintM = (z, lat) => (360 / 2 ** z) * 111320 * Math.cos((lat * Math.PI) / 180);
+const tileLat = (y, z) => { const n = Math.PI - (2 * Math.PI * y) / 2 ** z; return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))); };
+const hashInt = (gx, gy) => { const qx = Math.round(gx / 8), qy = Math.round(gy / 8); return (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663)) >>> 0; };
+const hash2 = (x, y) => { let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967295; };
+const pseudoHeight = (areaM2, elong, hv) => {
+  let hh = 4.5 + 0.38 * Math.sqrt(areaM2);
+  if (elong > 3) hh /= 1 + 0.22 * (elong - 3);
+  return Math.max(5, Math.min(70, hh)) * (0.9 + hv * 0.22);
+};
+
+function warpGround(blockRaw, gw, gh, a, b, c, d, cx, cy, outSize) {
+  const out = Buffer.allocUnsafe(outSize * outSize * 3);
+  const det = a * d - b * c;
+  for (let y = 0; y < outSize; y++) {
+    const sy = y + 0.5 - 512, oy = y * outSize * 3;
+    for (let x = 0; x < outSize; x++) {
+      const sx = x + 0.5 - 512;
+      const u = (d * sx - c * sy) / det + cx;
+      const v = (-b * sx + a * sy) / det + cy;
+      const o = oy + x * 3;
+      if (u < 0 || v < 0 || u >= gw - 1 || v >= gh - 1) { out[o] = BG[0]; out[o + 1] = BG[1]; out[o + 2] = BG[2]; continue; }
+      const x0 = Math.floor(u), y0 = Math.floor(v), fx = u - x0, fy = v - y0;
+      const i00 = (y0 * gw + x0) * 3, i10 = i00 + 3, i01 = i00 + gw * 3, i11 = i01 + 3;
+      for (let ch = 0; ch < 3; ch++) {
+        const top = blockRaw[i00 + ch] * (1 - fx) + blockRaw[i10 + ch] * fx;
+        const bot = blockRaw[i01 + ch] * (1 - fx) + blockRaw[i11 + ch] * fx;
+        out[o + ch] = Math.round(top * (1 - fy) + bot * fy);
+      }
+    }
+  }
+  return out;
+}
+
+function cleanCellRgb(groundRaw, coverRaw, MPP) {
+  const H = 1024 * 1024;
+  const cover = new Uint8Array(H);
+  for (let i = 0; i < H; i++) if (coverRaw[i * 3] > 128) cover[i] = 1;
+  const roof = new Uint8Array(H);
+  const roofTone = new Uint8Array(H);
+  for (let i = 0; i < H; i++) {
+    const rr = groundRaw[i * 3], gg = groundRaw[i * 3 + 1], bb = groundRaw[i * 3 + 2];
+    let best = 255, bd = 1e9;
+    for (let t = 0; t < ROOF_TONES.length; t++) { const p = ROOF_TONES[t]; const dd = Math.abs(rr - p[0]) + Math.abs(gg - p[1]) + Math.abs(bb - p[2]); if (dd < bd) { bd = dd; best = t; } }
+    if (bd < ROOF_TOL) { roof[i] = 1; roofTone[i] = best; }
+  }
+  const seen = new Uint8Array(H);
+  const stack = new Int32Array(H);
+  const comp = new Int32Array(H);
+  const blobs = [];
+  let scrubbed = 0;
+  for (let i = 0; i < H; i++) {
+    if (!roof[i] || cover[i] || seen[i]) continue;
+    let sp = 0, n = 0;
+    stack[sp++] = i; seen[i] = 1;
+    while (sp) {
+      const p = stack[--sp]; comp[n++] = p;
+      const x = p % 1024, y = (p - x) / 1024;
+      if (x > 0) { const q = p - 1; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
+      if (x < 1023) { const q = p + 1; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
+      if (y > 0) { const q = p - 1024; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
+      if (y < 1023) { const q = p + 1024; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
+    }
+    if (n < MIN_BLOB_PX) {
+      for (let j = 0; j < n; j++) { const o = comp[j] * 3; groundRaw[o] = EARTH[0]; groundRaw[o + 1] = EARTH[1]; groundRaw[o + 2] = EARTH[2]; }
+      scrubbed += n;
+      continue;
+    }
+    let mx = 0, my = 0;
+    const votes = new Int32Array(ROOF_TONES.length);
+    for (let j = 0; j < n; j++) { const p = comp[j]; mx += p % 1024; my += Math.floor(p / 1024); votes[roofTone[p]]++; }
+    mx /= n; my /= n;
+    let tone = 0; for (let t = 1; t < votes.length; t++) if (votes[t] > votes[tone]) tone = t;
+    let cxx = 0, cyy = 0, cxy = 0;
+    for (let j = 0; j < n; j++) { const p = comp[j]; const dx = (p % 1024) + 0.5 - mx, dy = Math.floor(p / 1024) + 0.5 - my; cxx += dx * dx; cyy += dy * dy; cxy += dx * dy; }
+    const ang = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const ux = Math.cos(ang), uy = Math.sin(ang), vx = -uy, vy = ux;
+    let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
+    for (let j = 0; j < n; j++) { const p = comp[j]; const dx = (p % 1024) + 0.5 - mx, dy = Math.floor(p / 1024) + 0.5 - my; const uu = dx * ux + dy * uy, vv = dx * vx + dy * vy; if (uu < u0) u0 = uu; if (uu > u1) u1 = uu; if (vv < v0) v0 = vv; if (vv > v1) v1 = vv; }
+    const corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(([uu, vv]) => [mx + uu * ux + vv * vx, my + uu * uy + vv * vy]);
+    const w = (u1 - u0) * MPP, hh = (v1 - v0) * MPP;
+    const areaM2 = Math.max(4, w * hh);
+    const elong = Math.max(w, hh) / Math.max(0.5, Math.min(w, hh));
+    const hv = hash2(Math.round(mx * 8), Math.round(my * 8));
+    const h = Math.max(4, Math.min(32, pseudoHeight(areaM2, elong, hv)));
+    blobs.push({ corners, cx: mx, cy: my, h, tone });
+  }
+  return { scrubbed, blobs };
+}
+
+function paintedTonesForLayer(origRaw, layer, sc) {
+  const tones = new Array(layer.length).fill(-1);
+  for (let i = 0; i < layer.length; i++) {
+    const ft = layer.feature(i); if (ft.type !== 3) continue;
+    const rings = ft.loadGeometry().map((ring) => ring.map((p) => [p.x * sc, p.y * sc]));
+    if (!rings.length || rings[0].length < 3) continue;
+    const outer = rings[0];
+    let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+    for (const [x, y] of outer) { if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
+    const inRing = (ring, x, y) => {
+      let inside = false;
+      for (let a = 0, b = ring.length - 1; a < ring.length; b = a++) {
+        const xi = ring[a][0], yi = ring[a][1], xj = ring[b][0], yj = ring[b][1];
+        if (((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)) inside = !inside;
+      }
+      return inside;
+    };
+    const votes = new Int32Array(ROOF_TONES.length);
+    const x0 = Math.max(0, Math.ceil(bx0)), x1 = Math.min(1023, Math.floor(bx1));
+    const y0 = Math.max(0, Math.ceil(by0)), y1 = Math.min(1023, Math.floor(by1));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const px = x + 0.5, py = y + 0.5;
+      if (!inRing(outer, px, py)) continue;
+      let hole = false; for (let hI = 1; hI < rings.length; hI++) if (inRing(rings[hI], px, py)) { hole = true; break; }
+      if (hole) continue;
+      const o = (y * 1024 + x) * 3; const rr = origRaw[o], gg = origRaw[o + 1], bb = origRaw[o + 2];
+      let best = -1, bd = 1e9;
+      for (let t = 0; t < ROOF_TONES.length; t++) { const p = ROOF_TONES[t]; const dd = Math.abs(rr - p[0]) + Math.abs(gg - p[1]) + Math.abs(bb - p[2]); if (dd < bd) { bd = dd; best = t; } }
+      if (bd < ROOF_TOL) votes[best]++;
+    }
+    let bestT = -1, bestN = 0;
+    for (let t = 0; t < votes.length; t++) if (votes[t] > bestN) { bestN = votes[t]; bestT = t; }
+    const ringArea = (ring) => { let a = 0; for (let k = 0; k < ring.length; k++) { const p = ring[k], q = ring[(k + 1) % ring.length]; a += p[0] * q[1] - q[0] * p[1]; } return Math.abs(a) / 2; };
+    let polyArea = ringArea(outer); for (let hI = 1; hI < rings.length; hI++) polyArea -= ringArea(rings[hI]);
+    if (bestT >= 0 && bestN >= 3 && bestN >= 0.12 * polyArea) tones[i] = bestT;
+  }
+  return tones;
+}
+
+// ---------------- main ----------------
+const args = parseArgs(process.argv.slice(2));
+const CITY = args.city;
+const WORK_DIR = path.resolve(args.workDir);
+const OUT_KEY = `data/${CITY}-2d/${CITY}-whitebox.pmtiles`;
+const GAP_HALF = args.gap;
+const CLEAN_INFILLS = !args.noInfills;
+
+const s3 = (args.upload || !args.proxyinput) ? makeS3() : null;
+if (args.upload && !args.force) {
+  const existing = await headObjectSize(s3, OUT_KEY);
+  if (existing > 1000) { console.log(`SKIP build: ${OUT_KEY} already exists in R2 (${(existing / 1e6).toFixed(1)} MB)`); process.exit(0); }
+}
+
+let proxyPath = args.proxyinput ? path.resolve(args.proxyinput) : null;
+if (!proxyPath) {
+  proxyPath = await tryDownloadR2(s3, `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`, path.join(WORK_DIR, `${CITY}-proxyinput.pmtiles`));
+  if (!proxyPath) { console.log(`NO proxyinput.pmtiles for ${CITY} in R2; nothing to do`); process.exit(0); }
+}
+const pmProxy = new PMTiles(new FdSource(proxyPath));
+const hdr = await pmProxy.getHeader();
+console.log(`[${CITY}] proxyinput z${hdr.minZoom}-${hdr.maxZoom} tileType ${hdr.tileType} tiles ${hdr.numAddressedTiles}`);
+
+// enumerate z14 cells (all 4 z15 children present)
+async function listZ14Cells(pm, h) {
+  const set = new Set();
+  async function walk(off, len) {
+    const dir = await pm.cache.getDirectory(pm.source, off, len, h);
+    for (const e of dir) {
+      if (e.runLength === 0) await walk(h.leafDirectoryOffset + e.offset, e.length);
+      else for (let i = 0; i < e.runLength; i++) {
+        const [z, x, y] = tileIdToZxy(e.tileId + i);
+        if (z === 15) set.add(x + "_" + y);
+      }
+    }
+  }
+  await walk(h.rootDirectoryOffset, h.rootDirectoryLength);
+  const cells = new Map();
+  for (const k of set) {
+    const [x, y] = k.split("_").map(Number);
+    const key = (x >> 1) + "_" + (y >> 1);
+    cells.set(key, (cells.get(key) || 0) + 1);
+  }
+  const out = [];
+  for (const [key, n] of cells) if (n === 4) { const [x, y] = key.split("_").map(Number); out.push([x, y]); }
+  out.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  return out;
+}
+let cells = await listZ14Cells(pmProxy, hdr);
+if (args.only) { const [ox, oy] = args.only.replace("z14_", "").split("_").map(Number); cells = cells.filter(([x, y]) => x === ox && y === oy); }
+if (args.z14box && args.z14box.length === 4) { const [bx0, by0, bx1, by1] = args.z14box; cells = cells.filter(([x, y]) => x >= bx0 && x <= bx1 && y >= by0 && y <= by1); }
+if (args.limit > 0) cells = cells.slice(0, args.limit);
+if (!cells.length) { console.log(`NO z14 cells for ${CITY}`); process.exit(0); }
+console.log(`[${CITY}] rendering ${cells.length} z14 cells`);
+
+// building source
+const pmBld = args.localBuildings ? new PMTiles(new FdSource(path.resolve(args.localBuildings))) : new PMTiles(new HttpsSource(args.overtureUrl));
+const bldCache = new Map();
+const BLD_CACHE_MAX = 200;
+async function getBldLayer(tx, ty) {
+  const key = tx + "_" + ty;
+  if (bldCache.has(key)) { const v = bldCache.get(key); bldCache.delete(key); bldCache.set(key, v); return v; }
+  const p = (async () => {
+    let data = null;
+    try { const res = await pmBld.getZxy(14, tx, ty); data = res && res.data ? Buffer.from(res.data) : null; } catch { data = null; }
+    if (!data || !data.length) return null;
+    const vt = new VectorTile(new Pbf(data));
+    return vt.layers.building || Object.values(vt.layers)[0] || null;
+  })();
+  bldCache.set(key, p);
+  try {
+    const v = await p;
+    while (bldCache.size > BLD_CACHE_MAX) { const k0 = bldCache.keys().next().value; if (k0 === key) break; bldCache.delete(k0); }
+    return v;
+  } catch { bldCache.delete(key); return null; }
+}
+
+async function getCellOriginal(tx, ty) {
+  const tiles = [];
+  for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
+    let t; try { t = await pmProxy.getZxy(15, tx * 2 + qx, ty * 2 + qy); } catch { t = null; }
+    if (!t || !t.data || t.data.byteLength === 0) return null;
+    tiles.push(Buffer.from(t.data));
+  }
+  const out = Buffer.allocUnsafe(1024 * 1024 * 3);
+  for (let i = 0; i < 4; i++) {
+    const { data, info } = await sharp(tiles[i]).resize(512, 512, { fit: "fill", kernel: "cubic" }).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    const qx = i % 2, qy = Math.floor(i / 2);
+    for (let y = 0; y < 512; y++) {
+      const src = (y * 512) * 3;
+      const dst = ((qy * 512 + y) * 1024 + qx * 512) * 3;
+      data.copy(out, dst, src, src + 512 * 3);
+    }
+  }
+  return out;
+}
+
+async function renderCover(layer) {
+  let coverSvg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\"><rect width=\"1024\" height=\"1024\" fill=\"#000\"/>";
+  if (layer) {
+    const sc = 1024 / layer.extent;
+    let dd = "";
+    for (let i = 0; i < layer.length; i++) {
+      const ft = layer.feature(i); if (ft.type !== 3) continue;
+      for (const ring of ft.loadGeometry()) { for (let j = 0; j < ring.length; j++) dd += (j === 0 ? "M" : "L") + (ring[j].x * sc).toFixed(1) + "," + (ring[j].y * sc).toFixed(1); dd += "Z"; }
+    }
+    coverSvg += "<path d=\"" + dd + "\" fill=\"#fff\" fill-rule=\"evenodd\"/>";
+  }
+  coverSvg += "</svg>";
+  return sharp(Buffer.from(coverSvg)).removeAlpha().raw().toBuffer();
+}
+
+const cleanCache = new Map();
+const CLEAN_CACHE_MAX = 220;
+async function getCleanCell(tx, ty) {
+  const key = tx + "_" + ty;
+  if (cleanCache.has(key)) { const v = cleanCache.get(key); cleanCache.delete(key); cleanCache.set(key, v); return v; }
+  const p = (async () => {
+    const t0 = tnow();
+    const orig = await getCellOriginal(tx, ty);
+    if (WB_PROFILE) profAdd("clean.cellOriginal", tnow() - t0);
+    if (!orig) return null;
+    const t1 = tnow();
+    const layer = await getBldLayer(tx, ty);
+    if (WB_PROFILE) profAdd("clean.bldLayer", tnow() - t1);
+    const t2 = tnow();
+    const tones = layer ? paintedTonesForLayer(orig, layer, 1024 / layer.extent) : [];
+    if (WB_PROFILE) profAdd("clean.tones", tnow() - t2);
+    const raw = Buffer.from(orig);
+    let out = { scrubbed: 0, blobs: [], tones };
+    if (CLEAN_INFILLS) {
+      const t3 = tnow();
+      const coverRaw = await renderCover(layer);
+      if (WB_PROFILE) profAdd("clean.coverRaster", tnow() - t3);
+      const lat = (tileLat(ty, 14) + tileLat(ty + 1, 14)) / 2;
+      const t4 = tnow();
+      out = { ...cleanCellRgb(raw, coverRaw, footprintM(14, lat) / 1024), tones };
+      if (WB_PROFILE) profAdd("clean.cleanCellRgb", tnow() - t4);
+    }
+    return { raw, ...out };
+  })();
+  cleanCache.set(key, p);
+  try {
+    const v = await p;
+    while (cleanCache.size > CLEAN_CACHE_MAX) { const k0 = cleanCache.keys().next().value; if (k0 === key) break; cleanCache.delete(k0); }
+    return v;
+  } catch (e) { cleanCache.delete(key); throw e; }
+}
+
+async function renderCell(x14, y14) {
+  const lat = (tileLat(y14, 14) + tileLat(y14 + 1, 14)) / 2;
+  const footprint = footprintM(14, lat);
+  const MPP = footprint / 1024;
+  const viewHeight = footprint * CAM.viewHeightFactor;
+  const S = 1024 / viewHeight;
+  const k = S * MPP;
+  const cosT = Math.cos(TH), sinT = Math.sin(TH);
+  const proj = (px, py, h = 0) => {
+    const wx = (px - 512) * MPP, wy = -(py - 512) * MPP;
+    const sx = 512 + S * (wx * r.x + wy * r.y);
+    const sy = 512 - S * (cosT * (wx * f.x + wy * f.y) + sinT * h);
+    return [sx, sy];
+  };
+
+  const feats = [];
+  const cleanedCells = [];
+  let totalScrubbed = 0, totalBlobs = 0;
+  const tFeat0 = tnow();
+  for (let gy = -1; gy <= 1; gy++) for (let gx = -1; gx <= 1; gx++) {
+    const tx = x14 + gx, ty = y14 + gy;
+    const clean = await getCleanCell(tx, ty);
+    if (clean) {
+      cleanedCells.push({ gx, gy, raw: clean.raw });
+      totalScrubbed += clean.scrubbed; totalBlobs += clean.blobs.length;
+      for (const b of clean.blobs) {
+        const rings = [b.corners.map(([cx2, cy2]) => ({ x: cx2 + gx * 1024, y: cy2 + gy * 1024 }))];
+        feats.push({ rings, cx: b.cx + gx * 1024, cy: b.cy + gy * 1024, h: b.h, tone: ROOF_PALETTE[b.tone ?? 0], depth: null });
+      }
+    }
+    const bLayer = await getBldLayer(tx, ty);
+    if (!bLayer) continue;
+    const sc = 1024 / bLayer.extent;
+    const ox = gx * 1024, oy = gy * 1024;
+    for (let i = 0; i < bLayer.length; i++) {
+      const ft = bLayer.feature(i);
+      if (ft.type !== 3) continue;
+      const geom = ft.loadGeometry();
+      if (!geom.length || geom[0].length < 3) continue;
+      const rings = geom.map((ring) => ring.map((p) => ({ x: p.x * sc + ox, y: p.y * sc + oy })));
+      const outer = rings[0];
+      let sx = 0, sy = 0, area2 = 0, bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+      for (let k2 = 0; k2 < outer.length; k2++) {
+        const pa = outer[k2], pb = outer[(k2 + 1) % outer.length];
+        sx += pa.x; sy += pa.y; area2 += pa.x * pb.y - pb.x * pa.y;
+        if (pa.x < bx0) bx0 = pa.x; if (pa.x > bx1) bx1 = pa.x;
+        if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y;
+      }
+      const cx = sx / outer.length, cy = sy / outer.length;
+      const areaM2 = Math.abs(area2) / 2 * MPP * MPP;
+      const bw = bx1 - bx0, bh = by1 - by0;
+      const p = ft.properties || {};
+      let hgt = null;
+      if (p.height != null && Number.isFinite(Number(p.height)) && Number(p.height) > 0) hgt = Number(p.height);
+      else if (p.num_floors != null && Number.isFinite(Number(p.num_floors)) && Number(p.num_floors) > 0) hgt = Number(p.num_floors) * 3.2;
+      else {
+        const elong = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+        hgt = pseudoHeight(areaM2, elong, hash2(Math.round(cx * 8), Math.round(cy * 8)));
+      }
+      hgt = Math.max(3, Math.min(450, hgt));
+      const sampledTone = clean && clean.tones && clean.tones[i] >= 0 ? ROOF_PALETTE[clean.tones[i]] : null;
+      const isLarge = Math.min(bw, bh) >= 18 && Math.max(bw, bh) >= 24;
+      const pal = isLarge ? ROOF_LARGE : ROOF_SMALL;
+      const hvTone = hashInt(x14 * 1024 + cx, y14 * 1024 + cy);
+      feats.push({ rings, cx, cy, h: hgt, tone: sampledTone || pal[hvTone % pal.length], depth: null });
+    }
+  }
+
+  if (WB_PROFILE) profAdd("cell.features", tnow() - tFeat0);
+  const kept = [];
+  for (const ft of feats) {
+    ft.depth = (ft.cx - 512) * MPP * f.x - (ft.cy - 512) * MPP * f.y;
+    const top = proj(ft.cx, ft.cy, ft.h), base = proj(ft.cx, ft.cy, 0);
+    let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+    for (const pa of ft.rings[0]) { if (pa.x < bx0) bx0 = pa.x; if (pa.x > bx1) bx1 = pa.x; if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y; }
+    const rad = Math.hypot(bx1 - bx0, by1 - by0) * 0.62;
+    if (Math.max(top[0], base[0]) + rad < 0 || Math.min(top[0], base[0]) - rad > 1024 || Math.max(top[1], base[1]) + rad < 0 || Math.min(top[1], base[1]) - rad > 1024) continue;
+    kept.push(ft);
+  }
+  kept.sort((p, q) => p.depth - q.depth);
+
+  const tGround0 = tnow();
+  const gsize = 3072;
+  const bgBuf = Buffer.alloc(gsize * gsize * 3);
+  for (let i = 0; i < gsize * gsize; i++) { bgBuf[i * 3] = BG[0]; bgBuf[i * 3 + 1] = BG[1]; bgBuf[i * 3 + 2] = BG[2]; }
+  const comps = cleanedCells.map((c) => ({ input: c.raw, raw: { width: 1024, height: 1024, channels: 3 }, left: (c.gx + 1) * 1024, top: (c.gy + 1) * 1024 }));
+  const groundBlockRaw = await sharp(bgBuf, { raw: { width: gsize, height: gsize, channels: 3 } }).composite(comps).removeAlpha().toColourspace("srgb").raw().toBuffer();
+  if (WB_PROFILE) profAdd("cell.groundComposite", tnow() - tGround0);
+  const tWarp0 = tnow();
+  const a = k * r.x, b = -k * cosT * f.x, c = -k * r.y, d = k * cosT * f.y;
+  const warped = warpGround(groundBlockRaw, gsize, gsize, a, b, c, d, 1536, 1536, 1024);
+  if (WB_PROFILE) profAdd("cell.warpGround", tnow() - tWarp0);
+  const tSvg0 = tnow();
+  const parts = [];
+  const fmt = (v) => (Math.round(v * 10) / 10).toString();
+  const toneCache = new Map();
+  const toneOf = (bi) => { if (!toneCache.has(bi)) { const col = wallRgb(bi / (WALL_LEVELS - 1) * 0.85 + 0.05); toneCache.set(bi, "rgb(" + col[0] + "," + col[1] + "," + col[2] + ")"); } return toneCache.get(bi); };
+  for (const feat of kept) {
+    const h = feat.h;
+    if (GAP_HALF > 0) {
+      let hd = "";
+      for (const ring of feat.rings) {
+        for (let i = 0; i < ring.length; i++) { const gp = proj(ring[i].x, ring[i].y, 0); hd += (i === 0 ? "M" : "L") + fmt(gp[0]) + "," + fmt(gp[1]); }
+        hd += "Z";
+      }
+      parts.push("<path d=\"" + hd + "\" fill=\"none\" stroke=\"" + GAP_COLOR + "\" stroke-width=\"" + (GAP_HALF * 2) + "\" stroke-linejoin=\"round\"/>");
+    }
+    const buckets = new Map();
+    for (const ring of feat.rings) {
+      let a2 = 0;
+      for (let i = 0; i < ring.length; i++) { const pa = ring[i], pb = ring[(i + 1) % ring.length]; a2 += pa.x * pb.y - pb.x * pa.y; }
+      const ori = a2 > 0 ? 1 : -1;
+      for (let i = 0; i < ring.length; i++) {
+        const pa = ring[i], pb = ring[(i + 1) % ring.length];
+        const ex = pb.x - pa.x, ey = pb.y - pa.y;
+        const el = Math.hypot(ex, ey);
+        if (el < 0.05) continue;
+        const nx = ori > 0 ? ey / el : -ey / el;
+        const ny = ori > 0 ? -ex / el : ex / el;
+        const nwx = nx, nwy = -ny;
+        if (nwx * camDir.x + nwy * camDir.y <= 0.01) continue;
+        const lit = Math.max(0, Math.min(1, 0.5 + 0.5 * (nwx * LIGHT.x + nwy * LIGHT.y)));
+        const bi = Math.max(0, Math.min(WALL_LEVELS - 1, Math.round((lit * 0.85 + 0.05) * (WALL_LEVELS - 1))));
+        const p0 = proj(pa.x, pa.y, 0), p1 = proj(pb.x, pb.y, 0), p2 = proj(pb.x, pb.y, h), p3 = proj(pa.x, pa.y, h);
+        const seg = "M" + fmt(p0[0]) + "," + fmt(p0[1]) + "L" + fmt(p1[0]) + "," + fmt(p1[1]) + "L" + fmt(p2[0]) + "," + fmt(p2[1]) + "L" + fmt(p3[0]) + "," + fmt(p3[1]) + "Z";
+        if (!buckets.has(bi)) buckets.set(bi, []);
+        buckets.get(bi).push(seg);
+      }
+    }
+    for (const [bi, segs] of buckets) {
+      const tone = toneOf(bi);
+      parts.push("<path d=\"" + segs.join("") + "\" fill=\"" + tone + "\" stroke=\"" + tone + "\" stroke-width=\"0.5\" stroke-linejoin=\"round\"/>");
+    }
+    let dd = "";
+    for (const ring of feat.rings) {
+      for (let i = 0; i < ring.length; i++) { const sp = proj(ring[i].x, ring[i].y, h); dd += (i === 0 ? "M" : "L") + fmt(sp[0]) + "," + fmt(sp[1]); }
+      dd += "Z";
+    }
+    parts.push("<path d=\"" + dd + "\" fill=\"" + (feat.tone || ROOF_SMALL[0]) + "\" fill-rule=\"evenodd\" stroke=\"" + INK + "\" stroke-opacity=\"0.6\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/>");
+  }
+  const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\">" + parts.join("") + "</svg>";
+  if (WB_PROFILE) profAdd("cell.svgBuild", tnow() - tSvg0);
+  const tRast0 = tnow();
+  const raw1024 = await sharp(warped, { raw: { width: 1024, height: 1024, channels: 3 } }).composite([{ input: Buffer.from(svg) }]).removeAlpha().raw().toBuffer();
+  if (WB_PROFILE) profAdd("cell.svgRasterize", tnow() - tRast0);
+  return { raw1024, kept: kept.length, blobs: totalBlobs, scrubbed: totalScrubbed, svgBytes: svg.length };
+}
+
+// ---- render all cells into the spool, encode 4 z15 WebP tiles per cell
+const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-whitebox.spool.bin`));
+let cursor = 0, doneN = 0;
+const t0 = Date.now();
+async function worker() {
+  while (cursor < cells.length) {
+    const [x14, y14] = cells[cursor++];
+    const res = await renderCell(x14, y14);
+    const tEnc0 = tnow();
+    for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
+      const buf = await sharp(res.raw1024, { raw: { width: 1024, height: 1024, channels: 3 } })
+        .extract({ left: qx * 512, top: qy * 512, width: 512, height: 512 })
+        .webp({ quality: args.quality }).toBuffer();
+      spool.add(15, x14 * 2 + qx, y14 * 2 + qy, buf);
+    }
+    if (WB_PROFILE) profAdd("cell.webpEncode4", tnow() - tEnc0);
+    doneN++;
+    if (doneN % 25 === 0 || doneN === cells.length) {
+      console.log(`[${CITY}] ${doneN}/${cells.length} z14 cells (${spool.entries.length} tiles, ${(spool.spoolOffset / 1e6).toFixed(0)} MB, ${((Date.now() - t0) / 1000).toFixed(0)}s)`);
+    }
+  }
+}
+await Promise.all(Array.from({ length: Math.min(args.concurrency, cells.length) }, () => worker()));
+
+let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+for (const t of spool.entries) {
+  const [, x, y] = tileIdToZxy(t.tileId);
+  if (x < minX) minX = x; if (x > maxX) maxX = x;
+  if (y < minY) minY = y; if (y > maxY) maxY = y;
+}
+const n15 = 1 << 15;
+const bounds = [
+  (minX / n15) * 360 - 180,
+  (Math.atan(Math.sinh(Math.PI * (1 - (2 * (maxY + 1)) / n15))) * 180) / Math.PI,
+  ((maxX + 1) / n15) * 360 - 180,
+  (Math.atan(Math.sinh(Math.PI * (1 - (2 * minY) / n15))) * 180) / Math.PI,
+];
+const center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
+const outPath = path.join(WORK_DIR, `${CITY}-whitebox.pmtiles`);
+const res = spool.finalize(outPath, {
+  tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
+  metadata: {
+    name: `${CITY}-whitebox`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: "whitebox-v1",
+    description: `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
+    source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
+  },
+});
+console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${res.numTiles} tiles, ${res.numLeaves} leaves, root ${res.rootBytes} B`);
+
+// quick self-verify: reopen archive, read header + a few tiles
+{
+  const pmOut = new PMTiles(new FdSource(outPath));
+  const h2 = await pmOut.getHeader();
+  if (Number(h2.numAddressedTiles) !== spool.entries.length) throw new Error("tile count mismatch " + h2.numAddressedTiles + " vs " + spool.entries.length);
+  const sample = cells[Math.floor(cells.length / 2)];
+  const st = await pmOut.getZxy(15, sample[0] * 2, sample[1] * 2);
+  if (!st || !st.data || st.data.byteLength < 100) throw new Error("sample tile unreadable");
+  console.log(`VERIFIED ${CITY}-whitebox.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
+}
+
+if (args.upload) {
+  await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles");
+}
+if (WB_PROFILE) { console.log("PROFILE (ms sum across " + doneN + " cells):", Object.entries(PROF).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + "=" + (v / 1000).toFixed(1) + "s").join(" ")); }
+console.log(`DONE ${CITY}: ${doneN} z14 cells in ${((Date.now() - t0) / 1000).toFixed(0)}s`);

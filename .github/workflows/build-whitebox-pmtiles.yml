@@ -1,0 +1,115 @@
+name: Build Whitebox PMTiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Optional comma-separated city slugs (empty = all cities in this repo)"
+        required: false
+        default: ""
+        type: string
+      force:
+        description: "Rebuild even if <city>-whitebox.pmtiles already exists in R2"
+        required: false
+        default: false
+        type: boolean
+      concurrency:
+        description: "Parallel z14 cell workers per job"
+        required: false
+        default: "8"
+        type: string
+      gap:
+        description: "Half-width (px @1024) of the empty seam between buildings (0 = off)"
+        required: false
+        default: "2.2"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      cities_json: ${{ steps.make_plan.outputs.cities_json }}
+      has_cities: ${{ steps.make_plan.outputs.has_cities }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install plan deps
+        run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3
+      - name: Plan city matrix (skip cities that already have whitebox.pmtiles in R2)
+        id: make_plan
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
+            const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
+            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
+            const force = "${{ inputs.force }}" === "true";
+            const selected = filter.length ? all.filter(c => filter.includes(c.city)) : all;
+            let out = selected;
+            if (!force) {
+              const s3 = new S3Client({
+                region: "auto",
+                endpoint: "https://" + process.env.CF_ACCOUNT_ID + ".r2.cloudflarestorage.com",
+                forcePathStyle: true,
+                credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY },
+              });
+              const bucket = process.env.R2_BUCKET || "globe";
+              const results = [];
+              let cursor = 0;
+              async function worker() {
+                while (cursor < selected.length) {
+                  const c = selected[cursor++];
+                  let exists = false;
+                  try {
+                    const h = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: "data/" + c.city + "-2d/" + c.city + "-whitebox.pmtiles" }));
+                    exists = Number(h.ContentLength || 0) > 1000;
+                  } catch {}
+                  results.push({ c, exists });
+                }
+              }
+              await Promise.all(Array.from({ length: 8 }, () => worker()));
+              out = results.filter(r => !r.exists).map(r => r.c);
+            }
+            const matrix = out.map(c => ({ city: c.city }));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "cities_json=" + JSON.stringify(matrix) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_cities=" + (matrix.length > 0 ? "true" : "false") + "\n");
+            console.log("Planned", matrix.length, "cities:", matrix.map(c => c.city).join(", "));
+          '
+
+  build:
+    needs: plan
+    if: ${{ needs.plan.outputs.has_cities == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        entry: ${{ fromJson(needs.plan.outputs.cities_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf @aws-sdk/client-s3
+      - name: Build whitebox.pmtiles
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          UV_THREADPOOL_SIZE: "8"
+        run: |
+          ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --upload"
+          if [ "${{ inputs.force }}" = "true" ]; then ARGS="${ARGS} --force"; fi
+          node --dns-result-order=ipv4first scripts/build_whitebox_pmtiles.mjs ${ARGS}

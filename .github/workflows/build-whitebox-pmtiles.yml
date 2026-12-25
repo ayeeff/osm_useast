@@ -34,6 +34,8 @@ jobs:
     outputs:
       cities_json: ${{ steps.make_plan.outputs.cities_json }}
       has_cities: ${{ steps.make_plan.outputs.has_cities }}
+      merges_json: ${{ steps.make_plan.outputs.merges_json }}
+      has_merges: ${{ steps.make_plan.outputs.has_merges }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -41,7 +43,7 @@ jobs:
           node-version: "22"
       - name: Install plan deps
         run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3
-      - name: Plan city matrix (skip cities that already have whitebox.pmtiles in R2)
+      - name: Plan build matrix (skip cities that already have whitebox.pmtiles in R2; shard big cities)
         id: make_plan
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -51,6 +53,7 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
+            const SHARD_SIZE = 4000;
             const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
             const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
             const force = "${{ inputs.force }}" === "true";
@@ -80,10 +83,18 @@ jobs:
               await Promise.all(Array.from({ length: 8 }, () => worker()));
               out = results.filter(r => !r.exists).map(r => r.c);
             }
-            const matrix = out.map(c => ({ city: c.city }));
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, "cities_json=" + JSON.stringify(matrix) + "\n");
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_cities=" + (matrix.length > 0 ? "true" : "false") + "\n");
-            console.log("Planned", matrix.length, "cities:", matrix.map(c => c.city).join(", "));
+            const build = [];
+            const merges = [];
+            for (const c of out) {
+              const shards = Math.max(1, Math.ceil((Number(c.z14) || 0) / SHARD_SIZE));
+              for (let i = 0; i < shards; i++) build.push({ city: c.city, shard: i, shards });
+              if (shards > 1) merges.push({ city: c.city, shards });
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "cities_json=" + JSON.stringify(build) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_cities=" + (build.length > 0 ? "true" : "false") + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "merges_json=" + JSON.stringify(merges) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_merges=" + (merges.length > 0 && build.length > 0 ? "true" : "false") + "\n");
+            console.log("Planned", out.length, "cities,", build.length, "build jobs,", merges.length, "merge jobs:", out.map(c => c.city).join(", "));
           '
 
   build:
@@ -111,5 +122,31 @@ jobs:
           UV_THREADPOOL_SIZE: "8"
         run: |
           ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --upload"
+          if [ "${{ matrix.entry.shards }}" -gt 1 ]; then ARGS="${ARGS} --parts ${{ matrix.entry.shards }} --part-index ${{ matrix.entry.shard }}"; fi
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="${ARGS} --force"; fi
           node --dns-result-order=ipv4first scripts/build_whitebox_pmtiles.mjs ${ARGS}
+
+  merge:
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.has_merges == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        entry: ${{ fromJson(needs.plan.outputs.merges_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install merge deps
+        run: npm install --no-save --no-audit --no-fund pmtiles @aws-sdk/client-s3
+      - name: Merge whitebox parts
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --upload

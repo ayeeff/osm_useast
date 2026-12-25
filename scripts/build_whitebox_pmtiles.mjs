@@ -48,7 +48,7 @@ function parseArgs(argv) {
   const out = {
     city: "", workDir: "work/whitebox", concurrency: 6, quality: 82, gap: 2.2,
     upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", localBuildings: "",
-    overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false,
+    overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -65,9 +65,12 @@ function parseArgs(argv) {
     else if (a === "--proxyinput") out.proxyinput = argv[++i];
     else if (a === "--local-buildings") out.localBuildings = argv[++i];
     else if (a === "--overture-url") out.overtureUrl = argv[++i];
+    else if (a === "--parts") out.parts = Math.max(1, Number(argv[++i]) || 1);
+    else if (a === "--part-index") out.partIndex = Number(argv[++i]);
     else if (a === "--no-infills") out.noInfills = true;
   }
   if (!out.city) throw new Error("--city <slug> required");
+  if (out.parts > 1 && !(out.partIndex >= 0 && out.partIndex < out.parts)) throw new Error("--parts N requires --part-index 0..N-1");
   return out;
 }
 
@@ -325,7 +328,12 @@ function paintedTonesForLayer(origRaw, layer, sc) {
 const args = parseArgs(process.argv.slice(2));
 const CITY = args.city;
 const WORK_DIR = path.resolve(args.workDir);
-const OUT_KEY = `data/${CITY}-2d/${CITY}-whitebox.pmtiles`;
+const SHARDS = args.parts > 1 ? args.parts : 1;
+const SHARD = args.parts > 1 ? args.partIndex : 0;
+const PART_TAG = SHARDS > 1 ? `-part-${SHARD}of${SHARDS}` : "";
+const OUT_KEY = SHARDS > 1
+  ? `data/${CITY}-2d/whitebox-parts/${CITY}-part-${SHARD}of${SHARDS}.pmtiles`
+  : `data/${CITY}-2d/${CITY}-whitebox.pmtiles`;
 const GAP_HALF = args.gap;
 const CLEAN_INFILLS = !args.noInfills;
 
@@ -372,9 +380,10 @@ async function listZ14Cells(pm, h) {
 let cells = await listZ14Cells(pmProxy, hdr);
 if (args.only) { const [ox, oy] = args.only.replace("z14_", "").split("_").map(Number); cells = cells.filter(([x, y]) => x === ox && y === oy); }
 if (args.z14box && args.z14box.length === 4) { const [bx0, by0, bx1, by1] = args.z14box; cells = cells.filter(([x, y]) => x >= bx0 && x <= bx1 && y >= by0 && y <= by1); }
+if (SHARDS > 1) cells = cells.filter((_, i) => i % SHARDS === SHARD);
 if (args.limit > 0) cells = cells.slice(0, args.limit);
 if (!cells.length) { console.log(`NO z14 cells for ${CITY}`); process.exit(0); }
-console.log(`[${CITY}] rendering ${cells.length} z14 cells`);
+console.log(`[${CITY}] rendering ${cells.length} z14 cells${SHARDS > 1 ? ` (part ${SHARD + 1}/${SHARDS})` : ""}`);
 
 // building source
 const pmBld = args.localBuildings ? new PMTiles(new FdSource(path.resolve(args.localBuildings))) : new PMTiles(new HttpsSource(args.overtureUrl));
@@ -619,7 +628,7 @@ async function renderCell(x14, y14) {
 }
 
 // ---- render all cells into the spool, encode 4 z15 WebP tiles per cell
-const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-whitebox.spool.bin`));
+const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-whitebox${PART_TAG}.spool.bin`));
 let cursor = 0, doneN = 0;
 const t0 = Date.now();
 async function worker() {
@@ -656,11 +665,11 @@ const bounds = [
   (Math.atan(Math.sinh(Math.PI * (1 - (2 * minY) / n15))) * 180) / Math.PI,
 ];
 const center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
-const outPath = path.join(WORK_DIR, `${CITY}-whitebox.pmtiles`);
+const outPath = path.join(WORK_DIR, `${CITY}-whitebox${PART_TAG}.pmtiles`);
 const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
-    name: `${CITY}-whitebox`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: "whitebox-v1",
+    name: `${CITY}-whitebox${PART_TAG}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: "whitebox-v1",
     description: `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
     source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },
@@ -675,11 +684,11 @@ console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} M
   const sample = cells[Math.floor(cells.length / 2)];
   const st = await pmOut.getZxy(15, sample[0] * 2, sample[1] * 2);
   if (!st || !st.data || st.data.byteLength < 100) throw new Error("sample tile unreadable");
-  console.log(`VERIFIED ${CITY}-whitebox.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
+  console.log(`VERIFIED ${CITY}-whitebox${PART_TAG}.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
 }
 
 if (args.upload) {
   await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles");
 }
 if (WB_PROFILE) { console.log("PROFILE (ms sum across " + doneN + " cells):", Object.entries(PROF).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + "=" + (v / 1000).toFixed(1) + "s").join(" ")); }
-console.log(`DONE ${CITY}: ${doneN} z14 cells in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+console.log(`DONE ${CITY}${PART_TAG}: ${doneN} z14 cells in ${((Date.now() - t0) / 1000).toFixed(0)}s`);

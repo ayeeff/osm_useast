@@ -23,6 +23,29 @@ on:
         required: false
         default: "2.2"
         type: string
+      view:
+        description: "Render view: oblique (axonometric iso3d) or topdown (2.5D extruded walls + cast shadows)"
+        required: false
+        default: "oblique"
+        type: choice
+        options:
+          - oblique
+          - topdown
+      sun_el:
+        description: "Topdown only: sun elevation in degrees (lower = longer shadows)"
+        required: false
+        default: "25"
+        type: string
+      shadow_opacity:
+        description: "Topdown only: cast shadow opacity 0-0.85"
+        required: false
+        default: "0.42"
+        type: string
+      wall_min_px:
+        description: "Topdown only: minimum extruded wall height in px @1024 (gives low-rise buildings distinct walls)"
+        required: false
+        default: "7"
+        type: string
 
 permissions:
   contents: read
@@ -57,6 +80,8 @@ jobs:
             const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
             const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
             const force = "${{ inputs.force }}" === "true";
+            const variant = "${{ inputs.view }}" === "topdown" ? "whitebox-topdown" : "whitebox";
+            const outExt = variant + ".pmtiles";
             const selected = filter.length ? all.filter(c => filter.includes(c.city)) : all;
             let out = selected;
             if (!force) {
@@ -74,7 +99,7 @@ jobs:
                   const c = selected[cursor++];
                   let exists = false;
                   try {
-                    const h = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: "data/" + c.city + "-2d/" + c.city + "-whitebox.pmtiles" }));
+                    const h = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: "data/" + c.city + "-2d/" + c.city + "-" + outExt }));
                     exists = Number(h.ContentLength || 0) > 1000;
                   } catch {}
                   results.push({ c, exists });
@@ -121,7 +146,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           UV_THREADPOOL_SIZE: "8"
         run: |
-          ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --upload"
+          ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --view ${{ inputs.view }} --sun-el ${{ inputs.sun_el }} --shadow-opacity ${{ inputs.shadow_opacity }} --wall-min-px ${{ inputs.wall_min_px }} --upload"
           if [ "${{ matrix.entry.shards }}" -gt 1 ]; then ARGS="${ARGS} --parts ${{ matrix.entry.shards }} --part-index ${{ matrix.entry.shard }}"; fi
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="${ARGS} --force"; fi
           node --dns-result-order=ipv4first scripts/build_whitebox_pmtiles.mjs ${ARGS}
@@ -149,4 +174,4 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --upload
+          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant ${{ inputs.view }} --upload

@@ -49,6 +49,8 @@ function parseArgs(argv) {
     city: "", workDir: "work/whitebox", concurrency: 6, quality: 82, gap: 2.2,
     upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", localBuildings: "",
     overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
+    view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
+    wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -67,10 +69,18 @@ function parseArgs(argv) {
     else if (a === "--overture-url") out.overtureUrl = argv[++i];
     else if (a === "--parts") out.parts = Math.max(1, Number(argv[++i]) || 1);
     else if (a === "--part-index") out.partIndex = Number(argv[++i]);
+    else if (a === "--view") out.view = String(argv[++i]).toLowerCase();
+    else if (a === "--sun-az") out.sunAz = Number(argv[++i]);
+    else if (a === "--sun-el") out.sunEl = Math.max(5, Math.min(89, Number(argv[++i]) || 45));
+    else if (a === "--shadow-opacity") out.shadowOpacity = Math.max(0, Math.min(0.85, Number(argv[++i])));
+    else if (a === "--wall-px-per-m") out.wallPxPerM = Math.max(0, Number(argv[++i]));
+    else if (a === "--wall-min-px") out.wallMinPx = Math.max(0, Number(argv[++i]));
+    else if (a === "--wall-shift") out.wallShift = Math.max(0, Number(argv[++i]));
     else if (a === "--no-infills") out.noInfills = true;
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (out.parts > 1 && !(out.partIndex >= 0 && out.partIndex < out.parts)) throw new Error("--parts N requires --part-index 0..N-1");
+  if (!["oblique", "topdown"].includes(out.view)) throw new Error("--view must be 'oblique' or 'topdown'");
   return out;
 }
 
@@ -207,6 +217,7 @@ const ROOF_TONES = [[214, 92, 58], [79, 93, 115], [217, 164, 78], [184, 82, 76],
 const ROOF_TOL = 42;
 const MIN_BLOB_PX = 8;
 const wallRgb = (t) => { const lo = [48, 45, 41], hi = [104, 98, 88]; return lo.map((v, i) => Math.round(v + (hi[i] - v) * t)); };
+const wallRgbTop = (t) => { const lo = [92, 85, 76], hi = [152, 138, 120]; return lo.map((v, i) => Math.round(v + (hi[i] - v) * t)); };
 const footprintM = (z, lat) => (360 / 2 ** z) * 111320 * Math.cos((lat * Math.PI) / 180);
 const tileLat = (y, z) => { const n = Math.PI - (2 * Math.PI * y) / 2 ** z; return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))); };
 const hashInt = (gx, gy) => { const qx = Math.round(gx / 8), qy = Math.round(gy / 8); return (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663)) >>> 0; };
@@ -216,6 +227,18 @@ const pseudoHeight = (areaM2, elong, hv) => {
   if (elong > 3) hh /= 1 + 0.22 * (elong - 3);
   return Math.max(5, Math.min(70, hh)) * (0.9 + hv * 0.22);
 };
+
+function convexHull(points) {
+  const pts = points.slice().sort((p, q) => p.x - q.x || p.y - q.y);
+  if (pts.length <= 2) return pts;
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const p of pts) { while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop(); lower.push(p); }
+  const upper = [];
+  for (let i = pts.length - 1; i >= 0; i--) { const p = pts[i]; while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop(); upper.push(p); }
+  lower.pop(); upper.pop();
+  return lower.concat(upper);
+}
 
 function warpGround(blockRaw, gw, gh, a, b, c, d, cx, cy, outSize) {
   const out = Buffer.allocUnsafe(outSize * outSize * 3);
@@ -339,12 +362,15 @@ function paintedTonesForLayer(origRaw, layer, sc) {
 const args = parseArgs(process.argv.slice(2));
 const CITY = args.city;
 const WORK_DIR = path.resolve(args.workDir);
+const TOPDOWN = args.view === "topdown";
+const VARIANT = TOPDOWN ? "whitebox-topdown" : "whitebox";
+const PART_DIR = TOPDOWN ? "whitebox-topdown-parts" : "whitebox-parts";
 const SHARDS = args.parts > 1 ? args.parts : 1;
 const SHARD = args.parts > 1 ? args.partIndex : 0;
 const PART_TAG = SHARDS > 1 ? `-part-${SHARD}of${SHARDS}` : "";
 const OUT_KEY = SHARDS > 1
-  ? `data/${CITY}-2d/whitebox-parts/${CITY}-part-${SHARD}of${SHARDS}.pmtiles`
-  : `data/${CITY}-2d/${CITY}-whitebox.pmtiles`;
+  ? `data/${CITY}-2d/${PART_DIR}/${CITY}-part-${SHARD}of${SHARDS}.pmtiles`
+  : `data/${CITY}-2d/${CITY}-${VARIANT}.pmtiles`;
 const GAP_HALF = args.gap;
 const CLEAN_INFILLS = !args.noInfills;
 
@@ -498,7 +524,11 @@ async function renderCell(x14, y14) {
   const S = 1024 / viewHeight;
   const k = S * MPP;
   const cosT = Math.cos(TH), sinT = Math.sin(TH);
+  const SH_AZ = args.sunAz * Math.PI / 180;
+  const SH_K = 1 / Math.tan(args.sunEl * Math.PI / 180);
+  const SH_DIR = { x: -Math.sin(SH_AZ), y: Math.cos(SH_AZ) };
   const proj = (px, py, h = 0) => {
+    if (TOPDOWN) return [px, py];
     const wx = (px - 512) * MPP, wy = -(py - 512) * MPP;
     const sx = 512 + S * (wx * r.x + wy * r.y);
     const sy = 512 - S * (cosT * (wx * f.x + wy * f.y) + sinT * h);
@@ -560,16 +590,42 @@ async function renderCell(x14, y14) {
 
   if (WB_PROFILE) profAdd("cell.features", tnow() - tFeat0);
   const kept = [];
-  for (const ft of feats) {
-    ft.depth = (ft.cx - 512) * MPP * f.x - (ft.cy - 512) * MPP * f.y;
-    const top = proj(ft.cx, ft.cy, ft.h), base = proj(ft.cx, ft.cy, 0);
-    let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
-    for (const pa of ft.rings[0]) { if (pa.x < bx0) bx0 = pa.x; if (pa.x > bx1) bx1 = pa.x; if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y; }
-    const rad = Math.hypot(bx1 - bx0, by1 - by0) * 0.62;
-    if (Math.max(top[0], base[0]) + rad < 0 || Math.min(top[0], base[0]) - rad > 1024 || Math.max(top[1], base[1]) + rad < 0 || Math.min(top[1], base[1]) - rad > 1024) continue;
-    kept.push(ft);
+  if (TOPDOWN) {
+    for (const ft of feats) {
+      const L = ft.h * SH_K / MPP;
+      const ox = SH_DIR.x * L, oy = SH_DIR.y * L;
+      const pts = [];
+      for (const ring of ft.rings) for (const pa of ring) pts.push({ x: pa.x, y: pa.y });
+      const spts = [];
+      for (const ring of ft.rings) for (const pa of ring) { spts.push({ x: pa.x, y: pa.y }); spts.push({ x: pa.x + ox, y: pa.y + oy }); }
+      const shadowHull = convexHull(spts);
+      const hpx = Math.max(args.wallMinPx, ft.h * args.wallPxPerM);
+      ft.wallPx = hpx;
+      ft.roofDx = -args.wallShift * hpx;
+      ft.roofDy = -hpx;
+      let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+      const acc = (pa) => { if (pa.x < bx0) bx0 = pa.x; if (pa.x > bx1) bx1 = pa.x; if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y; };
+      for (const pa of pts) { acc(pa); acc({ x: pa.x + ft.roofDx, y: pa.y + ft.roofDy }); }
+      if (args.shadowOpacity > 0) for (const pa of shadowHull) acc(pa);
+      const m = GAP_HALF * 2 + 3;
+      if (bx1 + m < 0 || bx0 - m > 1024 || by1 + m < 0 || by0 - m > 1024) continue;
+      ft.shadowHull = args.shadowOpacity > 0 ? shadowHull : null;
+      ft.depth = 0;
+      kept.push(ft);
+    }
+    kept.sort((p, q) => p.h - q.h);
+  } else {
+    for (const ft of feats) {
+      ft.depth = (ft.cx - 512) * MPP * f.x - (ft.cy - 512) * MPP * f.y;
+      const top = proj(ft.cx, ft.cy, ft.h), base = proj(ft.cx, ft.cy, 0);
+      let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+      for (const pa of ft.rings[0]) { if (pa.x < bx0) bx0 = pa.x; if (pa.x > bx1) bx1 = pa.x; if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y; }
+      const rad = Math.hypot(bx1 - bx0, by1 - by0) * 0.62;
+      if (Math.max(top[0], base[0]) + rad < 0 || Math.min(top[0], base[0]) - rad > 1024 || Math.max(top[1], base[1]) + rad < 0 || Math.min(top[1], base[1]) - rad > 1024) continue;
+      kept.push(ft);
+    }
+    kept.sort((p, q) => p.depth - q.depth);
   }
-  kept.sort((p, q) => p.depth - q.depth);
 
   const tGround0 = tnow();
   const gsize = 3072;
@@ -580,14 +636,70 @@ async function renderCell(x14, y14) {
   if (WB_PROFILE) profAdd("cell.groundComposite", tnow() - tGround0);
   const tWarp0 = tnow();
   const a = k * r.x, b = -k * cosT * f.x, c = -k * r.y, d = k * cosT * f.y;
-  const warped = warpGround(groundBlockRaw, gsize, gsize, a, b, c, d, 1536, 1536, 1024);
+  const warped = TOPDOWN
+    ? await sharp(groundBlockRaw, { raw: { width: gsize, height: gsize, channels: 3 } }).extract({ left: 1024, top: 1024, width: 1024, height: 1024 }).raw().toBuffer()
+    : warpGround(groundBlockRaw, gsize, gsize, a, b, c, d, 1536, 1536, 1024);
   if (WB_PROFILE) profAdd("cell.warpGround", tnow() - tWarp0);
   const tSvg0 = tnow();
   const parts = [];
   const fmt = (v) => (Math.round(v * 10) / 10).toString();
   const toneCache = new Map();
   const toneOf = (bi) => { if (!toneCache.has(bi)) { const col = wallRgb(bi / (WALL_LEVELS - 1) * 0.85 + 0.05); toneCache.set(bi, "rgb(" + col[0] + "," + col[1] + "," + col[2] + ")"); } return toneCache.get(bi); };
-  for (const feat of kept) {
+  if (TOPDOWN) {
+    const shOp = args.shadowOpacity;
+    const sunH = { x: Math.sin(SH_AZ), y: -Math.cos(SH_AZ) };
+    for (const feat of kept) {
+      if (shOp > 0 && feat.shadowHull && feat.shadowHull.length >= 3) {
+        let sd = "";
+        for (let i = 0; i < feat.shadowHull.length; i++) { const sp = feat.shadowHull[i]; sd += (i === 0 ? "M" : "L") + fmt(sp.x) + "," + fmt(sp.y); }
+        sd += "Z";
+        parts.push("<path d=\"" + sd + "\" fill=\"#000000\" fill-opacity=\"" + shOp + "\"/>");
+      }
+      // ground base + gap halo around the footprint (creates space between adjacent buildings)
+      let gd = "";
+      for (const ring of feat.rings) {
+        for (let i = 0; i < ring.length; i++) { const gp = ring[i]; gd += (i === 0 ? "M" : "L") + fmt(gp.x) + "," + fmt(gp.y); }
+        gd += "Z";
+      }
+      if (GAP_HALF > 0) parts.push("<path d=\"" + gd + "\" fill=\"" + GAP_COLOR + "\" stroke=\"" + GAP_COLOR + "\" stroke-width=\"" + (GAP_HALF * 2) + "\" stroke-linejoin=\"round\"/>");
+      else parts.push("<path d=\"" + gd + "\" fill=\"" + GAP_COLOR + "\"/>");
+      // extruded walls on the edges facing the viewer (roof is shifted by roofDx/roofDy)
+      const rdx = feat.roofDx, rdy = feat.roofDy;
+      const vx = -rdx, vy = -rdy, vl = Math.hypot(vx, vy) || 1;
+      const wallBuckets = new Map();
+      for (const ring of feat.rings) {
+        let a2 = 0;
+        for (let i = 0; i < ring.length; i++) { const pa = ring[i], pb = ring[(i + 1) % ring.length]; a2 += pa.x * pb.y - pb.x * pa.y; }
+        const ori = a2 > 0 ? 1 : -1;
+        for (let i = 0; i < ring.length; i++) {
+          const pa = ring[i], pb = ring[(i + 1) % ring.length];
+          const ex = pb.x - pa.x, ey = pb.y - pa.y;
+          const el = Math.hypot(ex, ey);
+          if (el < 0.05) continue;
+          const nx = ori > 0 ? ey / el : -ey / el;
+          const ny = ori > 0 ? -ex / el : ex / el;
+          if ((nx * vx + ny * vy) / vl <= 0.05) continue;
+          const lit = Math.max(0, Math.min(1, 0.5 + 0.5 * (nx * sunH.x + ny * sunH.y)));
+          const bi = Math.max(0, Math.min(WALL_LEVELS - 1, Math.round((lit * 0.85 + 0.05) * (WALL_LEVELS - 1))));
+          const quad = "M" + fmt(pa.x) + "," + fmt(pa.y) + "L" + fmt(pb.x) + "," + fmt(pb.y) + "L" + fmt(pb.x + rdx) + "," + fmt(pb.y + rdy) + "L" + fmt(pa.x + rdx) + "," + fmt(pa.y + rdy) + "Z";
+          if (!wallBuckets.has(bi)) wallBuckets.set(bi, []);
+          wallBuckets.get(bi).push(quad);
+        }
+      }
+      for (const [bi, segs] of wallBuckets) {
+        const col = wallRgbTop(bi / (WALL_LEVELS - 1) * 0.85 + 0.05);
+        const tone = "rgb(" + col[0] + "," + col[1] + "," + col[2] + ")";
+        parts.push("<path d=\"" + segs.join("") + "\" fill=\"" + tone + "\" stroke=\"" + tone + "\" stroke-width=\"0.6\" stroke-linejoin=\"round\"/>");
+      }
+      // roof (shifted toward the viewer)
+      let dd = "";
+      for (const ring of feat.rings) {
+        for (let i = 0; i < ring.length; i++) { const p = ring[i]; dd += (i === 0 ? "M" : "L") + fmt(p.x + rdx) + "," + fmt(p.y + rdy); }
+        dd += "Z";
+      }
+      parts.push("<path d=\"" + dd + "\" fill=\"" + (feat.tone || ROOF_SMALL[0]) + "\" fill-rule=\"evenodd\" stroke=\"" + INK + "\" stroke-opacity=\"0.6\" stroke-width=\"0.8\" stroke-linejoin=\"round\"/>");
+    }
+  } else for (const feat of kept) {
     const h = feat.h;
     if (GAP_HALF > 0) {
       let hd = "";
@@ -639,7 +751,7 @@ async function renderCell(x14, y14) {
 }
 
 // ---- render all cells into the spool, encode 4 z15 WebP tiles per cell
-const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-whitebox${PART_TAG}.spool.bin`));
+const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-${VARIANT}${PART_TAG}.spool.bin`));
 let cursor = 0, doneN = 0;
 const t0 = Date.now();
 async function worker() {
@@ -676,12 +788,15 @@ const bounds = [
   (Math.atan(Math.sinh(Math.PI * (1 - (2 * minY) / n15))) * 180) / Math.PI,
 ];
 const center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
-const outPath = path.join(WORK_DIR, `${CITY}-whitebox${PART_TAG}.pmtiles`);
+const outPath = path.join(WORK_DIR, `${CITY}-${VARIANT}${PART_TAG}.pmtiles`);
 const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
-    name: `${CITY}-whitebox${PART_TAG}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: "whitebox-v1",
-    description: `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
+    name: `${CITY}-${VARIANT}${PART_TAG}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: TOPDOWN ? "whitebox-topdown-v1" : "whitebox-v1",
+    view: TOPDOWN ? "topdown" : "oblique",
+    description: TOPDOWN
+      ? `Top-down 2.5D whitebox z15 (512x512) tiles with extruded walls and cast shadows (sunAz=${args.sunAz}, sunEl=${args.sunEl}, opacity=${args.shadowOpacity}, wallPxPerM=${args.wallPxPerM}, wallMinPx=${args.wallMinPx}) built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
+      : `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
     source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },
 });
@@ -695,7 +810,7 @@ console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} M
   const sample = cells[Math.floor(cells.length / 2)];
   const st = await pmOut.getZxy(15, sample[0] * 2, sample[1] * 2);
   if (!st || !st.data || st.data.byteLength < 100) throw new Error("sample tile unreadable");
-  console.log(`VERIFIED ${CITY}-whitebox${PART_TAG}.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
+  console.log(`VERIFIED ${CITY}-${VARIANT}${PART_TAG}.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
 }
 
 if (args.upload) {

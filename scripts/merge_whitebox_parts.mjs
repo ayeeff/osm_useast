@@ -17,7 +17,7 @@ const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_RELEASE = process.env.OVERTURE_RELEASE || "2026-12-16.0";
 
 function parseArgs(argv) {
-  const out = { city: "", parts: 0, workDir: "work/whitebox", localDir: "", upload: false, keepParts: false, force: false };
+  const out = { city: "", parts: 0, workDir: "work/whitebox", localDir: "", upload: false, keepParts: false, force: false, variant: "oblique" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--city") out.city = argv[++i];
@@ -27,9 +27,11 @@ function parseArgs(argv) {
     else if (a === "--upload") out.upload = true;
     else if (a === "--keep-parts") out.keepParts = true;
     else if (a === "--force") out.force = true;
+    else if (a === "--variant") out.variant = String(argv[++i]).toLowerCase();
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (!(out.parts >= 2)) throw new Error("--parts N (N >= 2) required");
+  if (!["oblique", "topdown"].includes(out.variant)) throw new Error("--variant must be 'oblique' or 'topdown'");
   return out;
 }
 
@@ -126,8 +128,11 @@ const args = parseArgs(process.argv.slice(2));
 const CITY = args.city;
 const N = args.parts;
 const WORK_DIR = path.resolve(args.workDir);
-const OUT_KEY = `data/${CITY}-2d/${CITY}-whitebox.pmtiles`;
-const partKey = (i) => `data/${CITY}-2d/whitebox-parts/${CITY}-part-${i}of${N}.pmtiles`;
+const TOPDOWN = args.variant === "topdown";
+const VARIANT = TOPDOWN ? "whitebox-topdown" : "whitebox";
+const PART_DIR = TOPDOWN ? "whitebox-topdown-parts" : "whitebox-parts";
+const OUT_KEY = `data/${CITY}-2d/${CITY}-${VARIANT}.pmtiles`;
+const partKey = (i) => `data/${CITY}-2d/${PART_DIR}/${CITY}-part-${i}of${N}.pmtiles`;
 
 const needS3 = args.upload || !args.localDir;
 const s3 = needS3 ? makeS3() : null;
@@ -137,13 +142,13 @@ if (args.upload && !args.force) {
 }
 
 const t0 = Date.now();
-const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-whitebox-merge.spool.bin`));
+const spool = new PmtilesSpoolWriter(path.join(WORK_DIR, `${CITY}-${VARIANT}-merge.spool.bin`));
 const seen = new Set();
 let totalInputBytes = 0;
 
 for (let i = 0; i < N; i++) {
   const localPath = args.localDir
-    ? path.join(args.localDir, `${CITY}-whitebox-part-${i}of${N}.pmtiles`)
+    ? path.join(args.localDir, `${CITY}-${VARIANT}-part-${i}of${N}.pmtiles`)
     : await downloadR2(s3, partKey(i), path.join(WORK_DIR, `${CITY}-part-${i}of${N}.pmtiles`), true);
   if (!fs.existsSync(localPath)) throw new Error(`missing part ${i}: ${localPath}`);
   totalInputBytes += fs.statSync(localPath).size;
@@ -178,12 +183,16 @@ const bounds = [
   (Math.atan(Math.sinh(Math.PI * (1 - (2 * minY) / n15))) * 180) / Math.PI,
 ];
 const center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
-const outPath = path.join(WORK_DIR, `${CITY}-whitebox.pmtiles`);
+const outPath = path.join(WORK_DIR, `${CITY}-${VARIANT}.pmtiles`);
 const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
-    name: `${CITY}-whitebox`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: "whitebox-v1",
-    description: `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
+    name: `${CITY}-${VARIANT}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15",
+    version: TOPDOWN ? "whitebox-topdown-v1" : "whitebox-v1",
+    view: TOPDOWN ? "topdown" : "oblique",
+    description: TOPDOWN
+      ? `Top-down 2.5D whitebox z15 (512x512) tiles with extruded walls and cast shadows built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
+      : `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
     source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },
 });
@@ -199,7 +208,7 @@ console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} M
   const [z, x, y] = tileIdToZxy(ids2[Math.floor(ids2.length / 2)]);
   const st = await pmOut.getZxy(z, x, y);
   if (!st || !st.data || st.data.byteLength < 100) throw new Error("sample tile unreadable");
-  console.log(`VERIFIED ${CITY}-whitebox.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
+  console.log(`VERIFIED ${CITY}-${VARIANT}.pmtiles: ${h2.numAddressedTiles} tiles, sample ${(st.data.byteLength / 1024).toFixed(0)} KB`);
 }
 
 if (args.upload) {

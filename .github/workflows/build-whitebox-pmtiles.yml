@@ -16,7 +16,7 @@ on:
       concurrency:
         description: "Parallel z14 cell workers per job"
         required: false
-        default: "8"
+        default: "6"
         type: string
       gap:
         description: "Half-width (px @1024) of the empty seam between buildings (0 = off)"

@@ -584,7 +584,7 @@ console.log(`[${CITY}] rendering ${cells.length} z14 cells${SHARDS > 1 ? ` (part
 // building source
 const pmBld = args.localBuildings ? new PMTiles(new FdSource(path.resolve(args.localBuildings))) : new PMTiles(new HttpsSource(args.overtureUrl));
 const bldCache = new Map();
-const BLD_CACHE_MAX = 200;
+const BLD_CACHE_MAX = 48;
 async function getBldLayer(tx, ty) {
   const key = tx + "_" + ty;
   if (bldCache.has(key)) { const v = bldCache.get(key); bldCache.delete(key); bldCache.set(key, v); return v; }
@@ -639,7 +639,7 @@ async function renderCover(layer) {
 }
 
 const cleanCache = new Map();
-const CLEAN_CACHE_MAX = 220;
+const CLEAN_CACHE_MAX = 24;
 async function getCleanCell(tx, ty) {
   const key = tx + "_" + ty;
   if (cleanCache.has(key)) { const v = cleanCache.get(key); cleanCache.delete(key); cleanCache.set(key, v); return v; }

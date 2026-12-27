@@ -46,6 +46,14 @@ on:
         required: false
         default: "7"
         type: string
+      look:
+        description: "Topdown look: v2 (golden-hour model, default) or v1 (classic dark iso)"
+        required: false
+        default: "v2"
+        type: choice
+        options:
+          - v2
+          - v1
 
 permissions:
   contents: read
@@ -146,7 +154,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           UV_THREADPOOL_SIZE: "8"
         run: |
-          ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --view ${{ inputs.view }} --sun-el ${{ inputs.sun_el }} --shadow-opacity ${{ inputs.shadow_opacity }} --wall-min-px ${{ inputs.wall_min_px }} --upload"
+          ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --view ${{ inputs.view }} --look ${{ inputs.look }} --sun-el ${{ inputs.sun_el }} --shadow-opacity ${{ inputs.shadow_opacity }} --wall-min-px ${{ inputs.wall_min_px }} --upload"
           if [ "${{ matrix.entry.shards }}" -gt 1 ]; then ARGS="${ARGS} --parts ${{ matrix.entry.shards }} --part-index ${{ matrix.entry.shard }}"; fi
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="${ARGS} --force"; fi
           node --dns-result-order=ipv4first scripts/build_whitebox_pmtiles.mjs ${ARGS}
@@ -174,4 +182,6 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
-          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant ${{ inputs.view }} --upload
+          FORCE_ARG=""
+          if [ "${{ inputs.force }}" = "true" ]; then FORCE_ARG="--force"; fi
+          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant ${{ inputs.view }} --upload ${FORCE_ARG}

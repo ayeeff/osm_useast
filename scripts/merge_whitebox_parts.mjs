@@ -188,10 +188,11 @@ const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
     name: `${CITY}-${VARIANT}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15",
-    version: TOPDOWN ? "whitebox-topdown-v1" : "whitebox-v1",
+    version: TOPDOWN ? "whitebox-topdown-v2" : "whitebox-v1",
     view: TOPDOWN ? "topdown" : "oblique",
+    ...(TOPDOWN ? { look: "v2" } : {}),
     description: TOPDOWN
-      ? `Top-down 2.5D whitebox z15 (512x512) tiles with extruded walls and cast shadows built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
+      ? `Top-down 2.5D whitebox z15 (512x512) tiles (golden-hour look v2: warm palette, two-tone facades, soft shadows, roof detail) built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
       : `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
     source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },

@@ -50,7 +50,7 @@ function parseArgs(argv) {
     upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", localBuildings: "",
     overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
     view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
-    wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22,
+    wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22, look: "v2",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -76,11 +76,13 @@ function parseArgs(argv) {
     else if (a === "--wall-px-per-m") out.wallPxPerM = Math.max(0, Number(argv[++i]));
     else if (a === "--wall-min-px") out.wallMinPx = Math.max(0, Number(argv[++i]));
     else if (a === "--wall-shift") out.wallShift = Math.max(0, Number(argv[++i]));
+    else if (a === "--look") out.look = String(argv[++i]).toLowerCase();
     else if (a === "--no-infills") out.noInfills = true;
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (out.parts > 1 && !(out.partIndex >= 0 && out.partIndex < out.parts)) throw new Error("--parts N requires --part-index 0..N-1");
   if (!["oblique", "topdown"].includes(out.view)) throw new Error("--view must be 'oblique' or 'topdown'");
+  if (!["v1", "v2"].includes(out.look)) throw new Error("--look must be 'v1' or 'v2'");
   return out;
 }
 
@@ -227,6 +229,163 @@ const pseudoHeight = (areaM2, elong, hv) => {
   if (elong > 3) hh /= 1 + 0.22 * (elong - 3);
   return Math.max(5, Math.min(70, hh)) * (0.9 + hv * 0.22);
 };
+
+// ---------------- topdown look v2 (golden-hour architectural model) ----------------
+const V2_SUN = { x: 0.548, y: 0.836 };
+const V2_SHADOW_DIR = { x: -V2_SUN.x, y: -V2_SUN.y };
+const V2_SHADOW_MAX = 64;
+const V2_SHADOW_RGB = [42, 32, 24];
+const V2_INK_RGB = [52, 42, 32];
+const V2_EARTH = [205, 195, 175];
+const V2_WALL_MASONRY = { lit: [208, 190, 159], shade: [80, 69, 57] };
+const V2_WALL_GLASS = { lit: [150, 172, 182], shade: [74, 90, 102] };
+const V2_ROOF_MAP = {
+  "#d65c3a": [185, 87, 63], "#4f5d73": [125, 138, 147], "#d9a44e": [201, 149, 75], "#b8524c": [168, 80, 63],
+  "#7c8694": [169, 163, 154], "#5c6878": [119, 129, 138], "#948c80": [179, 164, 143], "#c28f52": [201, 160, 106],
+};
+const V2_ROOF_EXTRAS = [[227, 214, 186], [201, 160, 106], [168, 80, 63], [179, 164, 143], [138, 148, 156], [94, 127, 133], [214, 196, 160], [150, 112, 86]];
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function pointInRing(ring, x, y) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i].x, yi = ring[i].y, xj = ring[j].x, yj = ring[j].y;
+    if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+function pointInRings(rings, x, y) {
+  if (!rings.length || !pointInRing(rings[0], x, y)) return false;
+  for (let h = 1; h < rings.length; h++) if (pointInRing(rings[h], x, y)) return false;
+  return true;
+}
+function stampDisc(buf, cx, cy, rad, rgb, alpha) {
+  const x0 = Math.max(0, Math.floor(cx - rad)), x1 = Math.min(1023, Math.ceil(cx + rad));
+  const y0 = Math.max(0, Math.floor(cy - rad)), y1 = Math.min(1023, Math.ceil(cy + rad));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const d = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
+    if (d > rad) continue;
+    const a = alpha * Math.min(1, (rad - d) / Math.max(0.7, rad * 0.45));
+    const o = (y * 1024 + x) * 3;
+    buf[o] = Math.round(buf[o] + (rgb[0] - buf[o]) * a);
+    buf[o + 1] = Math.round(buf[o + 1] + (rgb[1] - buf[o + 1]) * a);
+    buf[o + 2] = Math.round(buf[o + 2] + (rgb[2] - buf[o + 2]) * a);
+  }
+}
+function roofV2Color(baseHex, rnd) {
+  const base = V2_ROOF_MAP[baseHex] || V2_ROOF_EXTRAS[Math.floor(rnd() * V2_ROOF_EXTRAS.length)];
+  const pickExtra = rnd() < 0.16;
+  const src = pickExtra ? V2_ROOF_EXTRAS[Math.floor(rnd() * V2_ROOF_EXTRAS.length)] : base;
+  const jitter = 0.84 + rnd() * 0.20;
+  const warm = rnd() < 0.4 ? 1.04 : 1.0;
+  const mean = (src[0] + src[1] + src[2]) / 3;
+  const sat = 1.08;
+  return [0, 1, 2].map((i) => Math.round((mean + (src[i] - mean) * sat) * jitter * (i === 0 ? warm : 1) * (i === 2 ? 0.96 : 1)));
+}
+
+function enhanceGroundV2(buf, x14, y14) {
+  const W = 1024, H = 1024, N = W * H;
+  const cls = new Uint8Array(N);
+  const water = new Float32Array(N), veg = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const r = buf[i * 3], g = buf[i * 3 + 1], b = buf[i * 3 + 2];
+    if (b > r + 22 && b > g - 5 && b > 95) { cls[i] = 1; water[i] = 1; }
+    else if (g > r + 12 && g > b + 20 && g > 90) { cls[i] = 2; veg[i] = 1; }
+    else if (Math.min(r, g, b) > 175 && Math.max(r, g, b) - Math.min(r, g, b) < 40) cls[i] = 3;
+  }
+  const RA = 6, RB = 2 * RA + 1;
+  const boxBlur = (src) => {
+    const tmp = new Float32Array(N), out = new Float32Array(N);
+    for (let y = 0; y < H; y++) {
+      const row = y * W; let s = 0;
+      for (let x = -RA; x <= RA; x++) if (x >= 0 && x < W) s += src[row + x];
+      for (let x = 0; x < W; x++) { tmp[row + x] = s / RB; const xa = x - RA, xb = x + RA + 1; if (xa >= 0) s -= src[row + xa]; if (xb < W) s += src[row + xb]; }
+    }
+    for (let x = 0; x < W; x++) {
+      let s = 0;
+      for (let y = -RA; y <= RA; y++) if (y >= 0 && y < H) s += tmp[y * W + x];
+      for (let y = 0; y < H; y++) { out[y * W + x] = s / RB; const ya = y - RA, yb = y + RA + 1; if (ya >= 0) s -= tmp[ya * W + x]; if (yb < H) s += tmp[yb * W + x]; }
+    }
+    return out;
+  };
+  const waterAvg = boxBlur(water);
+  const hashNoise = (x, y) => {
+    let h = (Math.imul(x * 374761393 + y * 668265263 + x14 * 7919 + y14 * 104729, 1274126177)) >>> 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+    return (((h ^ (h >>> 16)) >>> 0) / 4294967295) - 0.5;
+  };
+  let vegCount = 0;
+  for (let y = 0; y < H; y++) {
+    const y2 = y >> 3;
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x, o = i * 3;
+      const r = buf[o], g = buf[o + 1], b = buf[o + 2];
+      const c = cls[i];
+      const n = hashNoise(x >> 1, y >> 1) * 7 + Math.sin(x * 0.043 + y * 0.027) * 2.2;
+      if (c === 1) {
+        const shore = Math.max(0, Math.min(1, (0.93 - waterAvg[i]) * 1.7));
+        const ripple = Math.sin(x * 0.11 + y * 0.07) * 2.5 + Math.sin(x * 0.05 - y * 0.13) * 1.5;
+        const deep = [72, 142, 196], shallow = [130, 188, 216];
+        const orig = [r, g, b];
+        for (let ch = 0; ch < 3; ch++) {
+          const col = deep[ch] + (shallow[ch] - deep[ch]) * shore;
+          buf[o + ch] = Math.max(0, Math.min(255, Math.round(col + ripple + (orig[ch] - 125) * 0.08)));
+        }
+      } else if (c === 2) {
+        vegCount++;
+        const t = Math.max(0, Math.min(1, ((g - 135) / 90) + hashNoise(x >> 4, y >> 4) * 0.35 + 0.15));
+        const dark = [104, 136, 80], light = [172, 192, 124];
+        for (let ch = 0; ch < 3; ch++) buf[o + ch] = Math.max(0, Math.min(255, Math.round(dark[ch] + (light[ch] - dark[ch]) * t + n * 0.6)));
+      } else if (c === 3) {
+        const lum = (r + g + b) / 765;
+        const tgt = [196, 191, 179];
+        const orig = [r, g, b];
+        for (let ch = 0; ch < 3; ch++) buf[o + ch] = Math.max(0, Math.min(255, Math.round(orig[ch] * 0.35 + tgt[ch] * (0.65 * (0.9 + lum * 0.14)) + n * 0.4)));
+      } else {
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        buf[o] = Math.max(0, Math.min(255, Math.round(r * 0.70 + lum * 0.20 + 4 + n * 0.7)));
+        buf[o + 1] = Math.max(0, Math.min(255, Math.round(g * 0.68 + lum * 0.19 + 2 + n * 0.6)));
+        buf[o + 2] = Math.max(0, Math.min(255, Math.round(b * 0.62 + lum * 0.15 + n * 0.5)));
+      }
+    }
+  }
+  // tree canopies scattered inside vegetation areas
+  const rng = mulberry32(hashInt(x14 * 13 + 1, y14 * 17 + 9));
+  const nTrees = Math.min(9000, Math.round(vegCount / 42));
+  for (let k = 0; k < nTrees; k++) {
+    const x = rng() * W, y = rng() * H;
+    if (cls[Math.floor(y) * W + Math.floor(x)] !== 2) { rng(); rng(); continue; }
+    const rad = 1.8 + rng() * 2.6;
+    const tint = rng();
+    stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [50, 70, 38], 0.28);
+    stampDisc(buf, x, y, rad, [84 + tint * 32, 118 + tint * 28, 60 + tint * 16], 0.86);
+    stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [144, 170, 100], 0.34);
+  }
+  return buf;
+}
+function gradeV2(buf) {
+  let hs = 1234567;
+  const rnd = () => { hs = (Math.imul(hs ^ (hs >>> 15), 2246822519) + 374761393) | 0; hs ^= hs >>> 13; hs = Math.imul(hs, 1274126177) | 0; hs ^= hs >>> 16; return ((hs >>> 0) / 4294967295) - 0.5; };
+  for (let i = 0; i < buf.length; i += 3) {
+    const r = buf[i], g = buf[i + 1], b = buf[i + 2];
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const grain = rnd() * 6;
+    const rr = (lum + (r - lum) * 0.76) * 0.85 + 2.5 + grain;
+    const gg = (lum + (g - lum) * 0.78) * 0.845 + 1.2 + grain;
+    const bb = (lum + (b - lum) * 0.80) * 0.82 + 1.0 + grain;
+    buf[i] = Math.max(0, Math.min(255, Math.round(rr)));
+    buf[i + 1] = Math.max(0, Math.min(255, Math.round(gg)));
+    buf[i + 2] = Math.max(0, Math.min(255, Math.round(bb)));
+  }
+  return buf;
+}
 
 function convexHull(points) {
   const pts = points.slice().sort((p, q) => p.x - q.x || p.y - q.y);
@@ -527,6 +686,7 @@ async function renderCell(x14, y14) {
   const SH_AZ = args.sunAz * Math.PI / 180;
   const SH_K = 1 / Math.tan(args.sunEl * Math.PI / 180);
   const SH_DIR = { x: -Math.sin(SH_AZ), y: Math.cos(SH_AZ) };
+  const LOOKV2 = TOPDOWN && args.look === "v2";
   const proj = (px, py, h = 0) => {
     if (TOPDOWN) return [px, py];
     const wx = (px - 512) * MPP, wy = -(py - 512) * MPP;
@@ -592,17 +752,21 @@ async function renderCell(x14, y14) {
   const kept = [];
   if (TOPDOWN) {
     for (const ft of feats) {
-      const L = ft.h * SH_K / MPP;
-      const ox = SH_DIR.x * L, oy = SH_DIR.y * L;
+      const L = LOOKV2 ? Math.max(3, Math.min(V2_SHADOW_MAX, (ft.h * SH_K / MPP) * 0.52)) : ft.h * SH_K / MPP;
+      const sdir = LOOKV2 ? V2_SHADOW_DIR : SH_DIR;
+      const ox = sdir.x * L, oy = sdir.y * L;
       const pts = [];
       for (const ring of ft.rings) for (const pa of ring) pts.push({ x: pa.x, y: pa.y });
       const spts = [];
       for (const ring of ft.rings) for (const pa of ring) { spts.push({ x: pa.x, y: pa.y }); spts.push({ x: pa.x + ox, y: pa.y + oy }); }
       const shadowHull = convexHull(spts);
-      const hpx = Math.max(args.wallMinPx, ft.h * args.wallPxPerM);
+      const hpx = LOOKV2
+        ? Math.max(args.wallMinPx, Math.min(64, ft.h * args.wallPxPerM))
+        : Math.max(args.wallMinPx, ft.h * args.wallPxPerM);
       ft.wallPx = hpx;
-      ft.roofDx = -args.wallShift * hpx;
+      ft.roofDx = -(LOOKV2 ? Math.min(args.wallShift, 0.16) : args.wallShift) * hpx;
       ft.roofDy = -hpx;
+      ft.seed = hashInt(x14 * 1024 + Math.round(ft.cx * 8), y14 * 1024 + Math.round(ft.cy * 8));
       let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
       const acc = (pa) => { if (pa.x < bx0) bx0 = pa.x; if (pa.x > bx1) bx1 = pa.x; if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y; };
       for (const pa of pts) { acc(pa); acc({ x: pa.x + ft.roofDx, y: pa.y + ft.roofDy }); }
@@ -639,13 +803,180 @@ async function renderCell(x14, y14) {
   const warped = TOPDOWN
     ? await sharp(groundBlockRaw, { raw: { width: gsize, height: gsize, channels: 3 } }).extract({ left: 1024, top: 1024, width: 1024, height: 1024 }).raw().toBuffer()
     : warpGround(groundBlockRaw, gsize, gsize, a, b, c, d, 1536, 1536, 1024);
+  const groundFinal = LOOKV2 ? enhanceGroundV2(warped, x14, y14) : warped;
   if (WB_PROFILE) profAdd("cell.warpGround", tnow() - tWarp0);
   const tSvg0 = tnow();
   const parts = [];
   const fmt = (v) => (Math.round(v * 10) / 10).toString();
   const toneCache = new Map();
   const toneOf = (bi) => { if (!toneCache.has(bi)) { const col = wallRgb(bi / (WALL_LEVELS - 1) * 0.85 + 0.05); toneCache.set(bi, "rgb(" + col[0] + "," + col[1] + "," + col[2] + ")"); } return toneCache.get(bi); };
-  if (TOPDOWN) {
+  if (LOOKV2) {
+    const shOp = args.shadowOpacity;
+    const sun2 = V2_SUN;
+    const earthCol = "rgb(" + V2_EARTH.join(",") + ")";
+    const wallTone = (pal, t, mul) => {
+      const lo = pal.shade, hi = pal.lit;
+      const c = [0, 1, 2].map((i) => Math.max(0, Math.min(255, Math.round((lo[i] + (hi[i] - lo[i]) * t) * mul))));
+      return "rgb(" + c.join(",") + ")";
+    };
+    const roofStr = (rgb) => "rgb(" + rgb.map((v) => Math.max(0, Math.min(255, Math.round(v)))).join(",") + ")";
+    const shadowCol = "rgb(" + V2_SHADOW_RGB.join(",") + ")";
+    const inkCol = "rgb(" + V2_INK_RGB.join(",") + ")";
+    for (const feat of kept) {
+      const seed = feat.seed || 1;
+      const rnd = mulberry32(seed);
+      const rdx = feat.roofDx, rdy = feat.roofDy;
+      // 1) soft warm cast shadow (layered strokes fake a penumbra)
+      if (shOp > 0 && feat.shadowHull && feat.shadowHull.length >= 3) {
+        let sd = "";
+        for (let i = 0; i < feat.shadowHull.length; i++) { const sp = feat.shadowHull[i]; sd += (i === 0 ? "M" : "L") + fmt(sp.x) + "," + fmt(sp.y); }
+        sd += "Z";
+        const hf = Math.min(1, feat.h / 130);
+        const op = shOp * (0.85 + 0.15 * hf);
+        parts.push("<path d=\"" + sd + "\" fill=\"" + shadowCol + "\" fill-opacity=\"" + (op * 1.0).toFixed(3) + "\" stroke=\"" + shadowCol + "\" stroke-opacity=\"" + (op * 0.34).toFixed(3) + "\" stroke-width=\"9\" stroke-linejoin=\"round\"/>");
+        parts.push("<path d=\"" + sd + "\" fill=\"" + shadowCol + "\" fill-opacity=\"" + (op * 0.50).toFixed(3) + "\" stroke=\"" + shadowCol + "\" stroke-opacity=\"" + (op * 0.30).toFixed(3) + "\" stroke-width=\"4\" stroke-linejoin=\"round\"/>");
+      }
+      // 2) warm sand gap halo
+      let gd = "";
+      for (const ring of feat.rings) {
+        for (let i = 0; i < ring.length; i++) { const gp = ring[i]; gd += (i === 0 ? "M" : "L") + fmt(gp.x) + "," + fmt(gp.y); }
+        gd += "Z";
+      }
+      if (GAP_HALF > 0) parts.push("<path d=\"" + gd + "\" fill=\"" + earthCol + "\" stroke=\"" + earthCol + "\" stroke-width=\"" + (GAP_HALF * 2) + "\" stroke-linejoin=\"round\"/>");
+      else parts.push("<path d=\"" + gd + "\" fill=\"" + earthCol + "\"/>");
+      // 3) extruded walls: sun-lit/shaded two-tone, split into a darker base band + lighter upper band
+      const isGlass = feat.h > 85 && (seed % 100) < 30;
+      const pal = isGlass ? V2_WALL_GLASS : V2_WALL_MASONRY;
+      const vx = -rdx, vy = -rdy, vl = Math.hypot(vx, vy) || 1;
+      const buckets = new Map();
+      for (const ring of feat.rings) {
+        let a2 = 0;
+        for (let i = 0; i < ring.length; i++) { const pa = ring[i], pb = ring[(i + 1) % ring.length]; a2 += pa.x * pb.y - pb.x * pa.y; }
+        const ori = a2 > 0 ? 1 : -1;
+        for (let i = 0; i < ring.length; i++) {
+          const pa = ring[i], pb = ring[(i + 1) % ring.length];
+          const ex = pb.x - pa.x, ey = pb.y - pa.y;
+          const el = Math.hypot(ex, ey);
+          if (el < 0.05) continue;
+          const nx = ori > 0 ? ey / el : -ey / el;
+          const ny = ori > 0 ? -ex / el : ex / el;
+          if ((nx * vx + ny * vy) / vl <= 0.03) continue;
+          const lit = Math.max(0, Math.min(1, 0.30 + 0.70 * (nx * sun2.x + ny * sun2.y)));
+          const lvl = Math.max(0, Math.min(5, Math.round(lit * 5)));
+          const midA = { x: pa.x + rdx * 0.34, y: pa.y + rdy * 0.34 };
+          const midB = { x: pb.x + rdx * 0.34, y: pb.y + rdy * 0.34 };
+          const topA = { x: pa.x + rdx, y: pa.y + rdy }, topB = { x: pb.x + rdx, y: pb.y + rdy };
+          for (let band = 0; band < 2; band++) {
+            const q0 = band === 0 ? pa : midA, q1 = band === 0 ? pb : midB;
+            const q2 = band === 0 ? midB : topB, q3 = band === 0 ? midA : topA;
+            const quad = "M" + fmt(q0.x) + "," + fmt(q0.y) + "L" + fmt(q1.x) + "," + fmt(q1.y) + "L" + fmt(q2.x) + "," + fmt(q2.y) + "L" + fmt(q3.x) + "," + fmt(q3.y) + "Z";
+            const key = (isGlass ? "g" : "m") + lvl + "b" + band;
+            if (!buckets.has(key)) buckets.set(key, []);
+            buckets.get(key).push(quad);
+          }
+        }
+      }
+      for (const [key, segs] of buckets) {
+        const isG = key[0] === "g";
+        const lvl = Number(key[1]), band = Number(key[3]);
+        const mul = band === 0 ? 0.85 : 1.0;
+        const col = wallTone(isG ? V2_WALL_GLASS : V2_WALL_MASONRY, lvl / 5, mul);
+        parts.push("<path d=\"" + segs.join("") + "\" fill=\"" + col + "\" stroke=\"" + col + "\" stroke-width=\"0.5\" stroke-linejoin=\"round\"/>");
+      }
+      // thin sunlit rim along the roof/wall seam + contact line at the base
+      let rimD = "", baseD = "";
+      for (const ring of feat.rings) {
+        let a2r = 0;
+        for (let i = 0; i < ring.length; i++) { const pa = ring[i], pb = ring[(i + 1) % ring.length]; a2r += pa.x * pb.y - pb.x * pa.y; }
+        const oriR = a2r > 0 ? 1 : -1;
+        for (let i = 0; i < ring.length; i++) {
+          const pa = ring[i], pb = ring[(i + 1) % ring.length];
+          const ex = pb.x - pa.x, ey = pb.y - pa.y, el = Math.hypot(ex, ey);
+          if (el < 0.1) continue;
+          const nx = oriR > 0 ? ey / el : -ey / el, ny = oriR > 0 ? -ex / el : ex / el;
+          if ((nx * vx + ny * vy) / vl <= 0.03) continue;
+          rimD += "M" + fmt(pa.x + rdx) + "," + fmt(pa.y + rdy) + "L" + fmt(pb.x + rdx) + "," + fmt(pb.y + rdy);
+          baseD += "M" + fmt(pa.x) + "," + fmt(pa.y) + "L" + fmt(pb.x) + "," + fmt(pb.y);
+        }
+      }
+      if (rimD) parts.push("<path d=\"" + rimD + "\" fill=\"none\" stroke=\"rgb(244,234,208)\" stroke-opacity=\"0.42\" stroke-width=\"0.9\" stroke-linejoin=\"round\"/>");
+      if (baseD) parts.push("<path d=\"" + baseD + "\" fill=\"none\" stroke=\"" + inkCol + "\" stroke-opacity=\"0.35\" stroke-width=\"0.9\" stroke-linejoin=\"round\"/>");
+      // 4) roof: warm tone, parapet stroke, thin warm ink outline
+      const roofBase = roofV2Color(feat.tone || "#d65c3a", rnd);
+      const rstr = roofStr(roofBase);
+      const roofDark = roofStr(roofBase.map((v) => v * 0.66));
+      const roofLight = roofStr(roofBase.map((v) => v * 1.12 + 10));
+      let dd = "";
+      for (const ring of feat.rings) {
+        for (let i = 0; i < ring.length; i++) { const p = ring[i]; dd += (i === 0 ? "M" : "L") + fmt(p.x + rdx) + "," + fmt(p.y + rdy); }
+        dd += "Z";
+      }
+      parts.push("<path d=\"" + dd + "\" fill=\"" + rstr + "\" fill-rule=\"evenodd\" stroke=\"" + roofDark + "\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/>");
+      parts.push("<path d=\"" + dd + "\" fill=\"none\" fill-rule=\"evenodd\" stroke=\"" + inkCol + "\" stroke-opacity=\"0.42\" stroke-width=\"0.6\" stroke-linejoin=\"round\"/>");
+      // 5) roof details
+      const rcx = feat.cx + rdx, rcy = feat.cy + rdy;
+      let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+      for (const ring of feat.rings) for (const pa of ring) { const x = pa.x + rdx, y = pa.y + rdy; if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
+      const rw = Math.max(0, bx1 - bx0), rh = Math.max(0, by1 - by0);
+      const areaPx = rw * rh;
+      if (areaPx >= 80) {
+        if (feat.h < 45 && Math.max(rw, rh) >= 10) {
+          const horiz = rw >= rh;
+          const hl = (horiz ? rw : rh) * 0.30;
+          const sx0 = rcx - (horiz ? hl : 0), sy0 = rcy - (horiz ? 0 : hl), sx1 = rcx + (horiz ? hl : 0), sy1 = rcy + (horiz ? 0 : hl);
+          parts.push("<path d=\"M" + fmt(sx0) + "," + fmt(sy0) + "L" + fmt(sx1) + "," + fmt(sy1) + "\" stroke=\"" + roofDark + "\" stroke-opacity=\"0.45\" stroke-width=\"1.1\"/>");
+        }
+        const nUnits = areaPx > 700 ? 3 : areaPx > 260 ? 2 : 1;
+        for (let u = 0; u < nUnits; u++) {
+          let ux = 0, uy = 0, ok = false;
+          for (let t = 0; t < 5 && !ok; t++) {
+            ux = rcx + (rnd() - 0.5) * rw * 0.58;
+            uy = rcy + (rnd() - 0.5) * rh * 0.58;
+            ok = pointInRings(feat.rings, ux - rdx, uy - rdy);
+          }
+          if (!ok) continue;
+          const small = Math.min(rw, rh);
+          const uw = Math.max(1.8, Math.min(5, small * (0.18 + rnd() * 0.16)));
+          const uh = Math.max(1.8, Math.min(5, small * (0.18 + rnd() * 0.16)));
+          parts.push("<rect x=\"" + fmt(ux - uw / 2 + 0.9) + "\" y=\"" + fmt(uy - uh / 2 + 0.9) + "\" width=\"" + fmt(uw) + "\" height=\"" + fmt(uh) + "\" fill=\"" + inkCol + "\" fill-opacity=\"0.20\"/>");
+          const fill = rnd() < 0.45 ? roofLight : roofDark;
+          parts.push("<rect x=\"" + fmt(ux - uw / 2) + "\" y=\"" + fmt(uy - uh / 2) + "\" width=\"" + fmt(uw) + "\" height=\"" + fmt(uh) + "\" fill=\"" + fill + "\" stroke=\"" + inkCol + "\" stroke-opacity=\"0.35\" stroke-width=\"0.5\"/>");
+        }
+      }
+      // 6) tiered setback / penthouse + spire on tall towers
+      if (feat.h >= 70 && areaPx >= 120) {
+        const fac = feat.h >= 150 ? 0.50 : 0.60;
+        const mkInset = (dx, dy) => {
+          let d2 = "";
+          for (const ring of feat.rings) {
+            for (let i = 0; i < ring.length; i++) {
+              const px = feat.cx + (ring[i].x - feat.cx) * fac + rdx + dx;
+              const py = feat.cy + (ring[i].y - feat.cy) * fac + rdy + dy;
+              d2 += (i === 0 ? "M" : "L") + fmt(px) + "," + fmt(py);
+            }
+            d2 += "Z";
+          }
+          return d2;
+        };
+        const wallCol = wallTone(pal, 0.55, 1.0);
+        parts.push("<path d=\"" + mkInset(1.4, 3.0) + "\" fill=\"" + wallCol + "\" fill-rule=\"evenodd\" stroke=\"" + wallCol + "\" stroke-width=\"0.5\"/>");
+        parts.push("<path d=\"" + mkInset(0, 0) + "\" fill=\"" + rstr + "\" fill-rule=\"evenodd\" stroke=\"" + roofDark + "\" stroke-width=\"1.1\"/>");
+        if (feat.h >= 150) {
+          const spLen = 7 + rnd() * 7;
+          parts.push("<path d=\"M" + fmt(rcx + 1.0) + "," + fmt(rcy) + "L" + fmt(rcx - 1.4) + "," + fmt(rcy - spLen * 0.9) + "\" stroke=\"" + roofDark + "\" stroke-width=\"1.3\"/>");
+          parts.push("<path d=\"M" + fmt(rcx) + "," + fmt(rcy) + "L" + fmt(rcx - 2.2) + "," + fmt(rcy - spLen) + "\" stroke=\"" + roofLight + "\" stroke-width=\"1.5\"/>");
+        }
+      } else if (feat.h >= 25 && feat.h < 95 && areaPx >= 60 && rnd() < 0.22) {
+        // water tank
+        let ux = rcx, uy = rcy, ok = false;
+        for (let t = 0; t < 4 && !ok; t++) { ux = rcx + (rnd() - 0.5) * rw * 0.4; uy = rcy + (rnd() - 0.5) * rh * 0.4; ok = pointInRings(feat.rings, ux - rdx, uy - rdy); }
+        if (ok) {
+          parts.push("<circle cx=\"" + fmt(ux) + "\" cy=\"" + fmt(uy) + "\" r=\"1.7\" fill=\"#7c6b58\" stroke=\"" + inkCol + "\" stroke-opacity=\"0.35\" stroke-width=\"0.45\"/>");
+          parts.push("<circle cx=\"" + fmt(ux - 0.4) + "\" cy=\"" + fmt(uy - 0.4) + "\" r=\"0.7\" fill=\"#a3927c\"/>");
+        }
+      }
+    }
+  } else if (TOPDOWN) {
     const shOp = args.shadowOpacity;
     const sunH = { x: Math.sin(SH_AZ), y: -Math.cos(SH_AZ) };
     for (const feat of kept) {
@@ -745,7 +1076,8 @@ async function renderCell(x14, y14) {
   const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1024\" height=\"1024\">" + parts.join("") + "</svg>";
   if (WB_PROFILE) profAdd("cell.svgBuild", tnow() - tSvg0);
   const tRast0 = tnow();
-  const raw1024 = await sharp(warped, { raw: { width: 1024, height: 1024, channels: 3 } }).composite([{ input: Buffer.from(svg) }]).removeAlpha().raw().toBuffer();
+  const raw1024 = await sharp(groundFinal, { raw: { width: 1024, height: 1024, channels: 3 } }).composite([{ input: Buffer.from(svg) }]).removeAlpha().raw().toBuffer();
+  if (LOOKV2) gradeV2(raw1024);
   if (WB_PROFILE) profAdd("cell.svgRasterize", tnow() - tRast0);
   return { raw1024, kept: kept.length, blobs: totalBlobs, scrubbed: totalScrubbed, svgBytes: svg.length };
 }
@@ -792,10 +1124,11 @@ const outPath = path.join(WORK_DIR, `${CITY}-${VARIANT}${PART_TAG}.pmtiles`);
 const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
-    name: `${CITY}-${VARIANT}${PART_TAG}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: TOPDOWN ? "whitebox-topdown-v1" : "whitebox-v1",
+    name: `${CITY}-${VARIANT}${PART_TAG}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15", version: TOPDOWN ? (args.look === "v2" ? "whitebox-topdown-v2" : "whitebox-topdown-v1") : "whitebox-v1",
     view: TOPDOWN ? "topdown" : "oblique",
+    ...(TOPDOWN ? { look: args.look } : {}),
     description: TOPDOWN
-      ? `Top-down 2.5D whitebox z15 (512x512) tiles with extruded walls and cast shadows (sunAz=${args.sunAz}, sunEl=${args.sunEl}, opacity=${args.shadowOpacity}, wallPxPerM=${args.wallPxPerM}, wallMinPx=${args.wallMinPx}) built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
+      ? `Top-down 2.5D whitebox z15 (512x512) tiles with extruded walls and cast shadows (look=${args.look}, sunEl=${args.sunEl}, opacity=${args.shadowOpacity}, wallPxPerM=${args.wallPxPerM}, wallMinPx=${args.wallMinPx}) built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
       : `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
     source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },

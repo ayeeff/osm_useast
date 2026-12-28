@@ -1,0 +1,163 @@
+name: Build Whitebox Exterior PMTiles (48-colour skin)
+
+# Re-skins building exteriors of <city>-whitebox-topdown.pmtiles with the isometric.nyc 48-colour
+# SVG palette (scripts/build_whitebox_exterior_pmtiles.mjs) and uploads the result to R2 as
+#   data/<city>-2d/<city>-whitebox-topdown-exterior48.pmtiles
+# Buildings split across tile borders are merged per Overture building id and skinned with one
+# seed, so there are no exterior seams between z15 tiles.
+#
+# Sharded cities (shards > 1) build part archives under
+#   data/<city>-2d/whitebox-topdown-exterior48-parts/<city>-part-<i>of<N>.pmtiles
+# which the merge job combines into the final archive and then deletes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Comma-separated city slugs (empty = all cities in this repo that have a whitebox-topdown archive in R2)"
+        required: false
+        default: "newyork"
+        type: string
+      force:
+        description: "Rebuild even if <city>-whitebox-topdown-exterior48.pmtiles already exists in R2"
+        required: false
+        default: false
+        type: boolean
+      shards:
+        description: "Parallel z14-cell shards per city (jobs); 1 = single job"
+        required: false
+        default: "8"
+        type: string
+      seed:
+        description: "Palette seed mixed into each building's id hash"
+        required: false
+        default: "11"
+        type: string
+      quality:
+        description: "WebP quality for the output z15 tiles"
+        required: false
+        default: "84"
+        type: string
+      concurrency:
+        description: "libvips/sharp threads per job"
+        required: false
+        default: "4"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      cities_json: ${{ steps.make_plan.outputs.cities_json }}
+      has_cities: ${{ steps.make_plan.outputs.has_cities }}
+      merges_json: ${{ steps.make_plan.outputs.merges_json }}
+      has_merges: ${{ steps.make_plan.outputs.has_merges }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install plan deps
+        run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3
+      - name: Plan build matrix
+        id: make_plan
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
+            const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
+            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
+            const force = "${{ inputs.force }}" === "true";
+            const shardsIn = Math.max(1, parseInt("${{ inputs.shards }}", 10) || 1);
+            const selected = filter.length ? all.filter(c => filter.includes(c.city)) : all;
+            const s3 = new S3Client({
+              region: "auto",
+              endpoint: "https://" + process.env.CF_ACCOUNT_ID + ".r2.cloudflarestorage.com",
+              forcePathStyle: true,
+              credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY },
+            });
+            const bucket = process.env.R2_BUCKET || "globe";
+            async function size(key) {
+              try { const h = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key })); return Number(h.ContentLength || 0); } catch { return 0; }
+            }
+            const build = [];
+            const merges = [];
+            for (const c of selected) {
+              const srcKey = "data/" + c.city + "-2d/" + c.city + "-whitebox-topdown.pmtiles";
+              const outKey = "data/" + c.city + "-2d/" + c.city + "-whitebox-topdown-exterior48.pmtiles";
+              if ((await size(srcKey)) < 1000) { console.log("skip (no whitebox-topdown source in R2):", c.city); continue; }
+              if (!force && (await size(outKey)) > 1000) { console.log("skip (exterior48 already in R2):", c.city); continue; }
+              const shards = Math.max(1, Math.min(shardsIn, Number(c.z14) || 1));
+              for (let i = 0; i < shards; i++) build.push({ city: c.city, shard: i, shards });
+              if (shards > 1) merges.push({ city: c.city, shards });
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "cities_json=" + JSON.stringify(build) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_cities=" + (build.length > 0 ? "true" : "false") + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "merges_json=" + JSON.stringify(merges) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_merges=" + (merges.length > 0 && build.length > 0 ? "true" : "false") + "\n");
+            console.log("Planned", build.length, "build jobs,", merges.length, "merge jobs:", build.map(b => b.city + "#" + b.shard).join(", "));
+          '
+
+  build:
+    needs: plan
+    if: ${{ needs.plan.outputs.has_cities == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        entry: ${{ fromJson(needs.plan.outputs.cities_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf@3.2.1 polygon-clipping @aws-sdk/client-s3
+      - name: Build exterior-skin whitebox pmtiles
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          UV_THREADPOOL_SIZE: "8"
+        run: |
+          ARGS="--city ${{ matrix.entry.city }} --seed ${{ inputs.seed }} --quality ${{ inputs.quality }} --concurrency ${{ inputs.concurrency }} --upload"
+          if [ "${{ matrix.entry.shards }}" -gt 1 ]; then ARGS="${ARGS} --parts ${{ matrix.entry.shards }} --part-index ${{ matrix.entry.shard }}"; fi
+          if [ "${{ inputs.force }}" = "true" ]; then ARGS="${ARGS} --force"; fi
+          node --dns-result-order=ipv4first scripts/build_whitebox_exterior_pmtiles.mjs ${ARGS}
+
+  merge:
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.has_merges == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        entry: ${{ fromJson(needs.plan.outputs.merges_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install merge deps
+        run: npm install --no-save --no-audit --no-fund pmtiles @aws-sdk/client-s3
+      - name: Merge exterior-skin parts and upload
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          FORCE_ARG=""
+          if [ "${{ inputs.force }}" = "true" ]; then FORCE_ARG="--force"; fi
+          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant exterior48 --upload ${FORCE_ARG}

@@ -31,7 +31,7 @@ function parseArgs(argv) {
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (!(out.parts >= 2)) throw new Error("--parts N (N >= 2) required");
-  if (!["oblique", "topdown"].includes(out.variant)) throw new Error("--variant must be 'oblique' or 'topdown'");
+  if (!["oblique", "topdown", "exterior48"].includes(out.variant)) throw new Error("--variant must be 'oblique', 'topdown' or 'exterior48'");
   return out;
 }
 
@@ -129,8 +129,9 @@ const CITY = args.city;
 const N = args.parts;
 const WORK_DIR = path.resolve(args.workDir);
 const TOPDOWN = args.variant === "topdown";
-const VARIANT = TOPDOWN ? "whitebox-topdown" : "whitebox";
-const PART_DIR = TOPDOWN ? "whitebox-topdown-parts" : "whitebox-parts";
+const EXTERIOR = args.variant === "exterior48";
+const VARIANT = EXTERIOR ? "whitebox-topdown-exterior48" : (TOPDOWN ? "whitebox-topdown" : "whitebox");
+const PART_DIR = EXTERIOR ? "whitebox-topdown-exterior48-parts" : (TOPDOWN ? "whitebox-topdown-parts" : "whitebox-parts");
 const OUT_KEY = `data/${CITY}-2d/${CITY}-${VARIANT}.pmtiles`;
 const partKey = (i) => `data/${CITY}-2d/${PART_DIR}/${CITY}-part-${i}of${N}.pmtiles`;
 
@@ -188,13 +189,15 @@ const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
     name: `${CITY}-${VARIANT}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15",
-    version: TOPDOWN ? "whitebox-topdown-v2" : "whitebox-v1",
-    view: TOPDOWN ? "topdown" : "oblique",
-    ...(TOPDOWN ? { look: "v2" } : {}),
-    description: TOPDOWN
+    version: EXTERIOR ? "whitebox-topdown-exterior-v2-48c" : (TOPDOWN ? "whitebox-topdown-v2" : "whitebox-v1"),
+    view: EXTERIOR || TOPDOWN ? "topdown" : "oblique",
+    ...(TOPDOWN || EXTERIOR ? { look: "v2" } : {}),
+    description: EXTERIOR
+      ? `Top-down 2.5D whitebox z15 (512x512) tiles with building exteriors re-skinned in the isometric.nyc 48-colour SVG palette (exterior48); footprints, heights, roof shifts, ground and shadows preserved; buildings split across tile borders are merged per Overture building id and skinned with one seed so there are no exterior seams (Overture ${OVERTURE_RELEASE})`
+      : TOPDOWN
       ? `Top-down 2.5D whitebox z15 (512x512) tiles (golden-hour look v2: warm palette, two-tone facades, soft shadows, roof detail) built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`
       : `Axonometric iso3d whitebox z15 (512x512) tiles built from ${CITY}-proxyinput + Overture buildings (${OVERTURE_RELEASE})`,
-    source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
+    source: EXTERIOR ? `data/${CITY}-2d/${CITY}-whitebox-topdown.pmtiles` : `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },
 });
 console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${res.numTiles} tiles, ${res.numLeaves} leaves, root ${res.rootBytes} B`);

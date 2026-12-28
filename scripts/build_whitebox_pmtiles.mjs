@@ -424,33 +424,84 @@ function warpGround(blockRaw, gw, gh, a, b, c, d, cx, cy, outSize) {
 
 function cleanCellRgb(groundRaw, coverRaw, MPP) {
   const H = 1024 * 1024;
+  const W = 1024;
   const cover = new Uint8Array(H);
   for (let i = 0; i < H; i++) if (coverRaw[i * 3] > 128) cover[i] = 1;
+  const water = new Uint8Array(H);
+  const land = new Uint8Array(H);
   const roof = new Uint8Array(H);
   const roofTone = new Uint8Array(H);
   for (let i = 0; i < H; i++) {
-    const rr = groundRaw[i * 3], gg = groundRaw[i * 3 + 1], bb = groundRaw[i * 3 + 2];
+    const o = i * 3, rr = groundRaw[o], gg = groundRaw[o + 1], bb = groundRaw[o + 2];
+    if (rr < 75 && bb >= 125 && bb - rr >= 70 && bb - gg >= 25 && gg >= 60) { water[i] = 1; continue; }
+    land[i] = 1;
     let best = 255, bd = 1e9;
     for (let t = 0; t < ROOF_TONES.length; t++) { const p = ROOF_TONES[t]; const dd = Math.abs(rr - p[0]) + Math.abs(gg - p[1]) + Math.abs(bb - p[2]); if (dd < bd) { bd = dd; best = t; } }
     if (bd < ROOF_TOL) { roof[i] = 1; roofTone[i] = best; }
   }
-  const seen = new Uint8Array(H);
+  // solid land: erode land by K, keep large / border-connected land cores, dilate back by K+1.
+  // Everything not solid (painted boats, ships, piers, crossing lines on water) is treated as water-like
+  // so it never becomes an infill box or an Overture building, while proxy ground art is left intact.
+  const boxIntegral = (m) => {
+    const I = new Uint32Array((W + 1) * (W + 1));
+    for (let y = 0; y < W; y++) { let row = 0; const o = (y + 1) * (W + 1), op = y * (W + 1); for (let x = 0; x < W; x++) { row += m[y * W + x]; I[o + x + 1] = I[op + x + 1] + row; } }
+    return I;
+  };
+  const sumBox = (I, x0, y0, x1, y1) => I[(y1 + 1) * (W + 1) + (x1 + 1)] - I[y0 * (W + 1) + (x1 + 1)] - I[(y1 + 1) * (W + 1) + x0] + I[y0 * (W + 1) + x0];
+  const K = 2;
+  const IL = boxIntegral(land);
+  const core = new Uint8Array(H);
+  for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+    const x0 = Math.max(0, x - K), x1 = Math.min(W - 1, x + K), y0 = Math.max(0, y - K), y1 = Math.min(W - 1, y + K);
+    if (sumBox(IL, x0, y0, x1, y1) === (x1 - x0 + 1) * (y1 - y0 + 1)) core[y * W + x] = 1;
+  }
+  const seenC = new Uint8Array(H);
   const stack = new Int32Array(H);
   const comp = new Int32Array(H);
-  const blobs = [];
-  let scrubbed = 0;
+  const keepCore = new Uint8Array(H);
   for (let i = 0; i < H; i++) {
-    if (!roof[i] || cover[i] || seen[i]) continue;
-    let sp = 0, n = 0;
-    stack[sp++] = i; seen[i] = 1;
+    if (!core[i] || seenC[i]) continue;
+    let sp = 0, n = 0, touch = false;
+    stack[sp++] = i; seenC[i] = 1;
     while (sp) {
       const p = stack[--sp]; comp[n++] = p;
-      const x = p % 1024, y = (p - x) / 1024;
-      if (x > 0) { const q = p - 1; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
-      if (x < 1023) { const q = p + 1; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
-      if (y > 0) { const q = p - 1024; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
-      if (y < 1023) { const q = p + 1024; if (roof[q] && !cover[q] && !seen[q]) { seen[q] = 1; stack[sp++] = q; } }
+      const x = p % W, y = (p - x) / W;
+      if (x === 0 || x === W - 1 || y === 0 || y === W - 1) touch = true;
+      if (x > 0) { const q = p - 1; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+      if (x < W - 1) { const q = p + 1; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+      if (y > 0) { const q = p - W; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+      if (y < W - 1) { const q = p + W; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
     }
+    if (touch || n >= 20000) for (let j = 0; j < n; j++) keepCore[comp[j]] = 1;
+  }
+  const IK = boxIntegral(keepCore);
+  const D = K + 1;
+  const solid = new Uint8Array(H);
+  for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+    const x0 = Math.max(0, x - D), x1 = Math.min(W - 1, x + D), y0 = Math.max(0, y - D), y1 = Math.min(W - 1, y + D);
+    if (sumBox(IK, x0, y0, x1, y1) > 0) solid[y * W + x] = 1;
+  }
+  const wreg = new Uint8Array(H);
+  for (let i = 0; i < H; i++) if (water[i] || (land[i] && !solid[i])) wreg[i] = 1;
+  // normalise true water pixels so enhanceGroundV2 regenerates a clean water surface
+  const WATER_RGB = [72, 142, 196];
+  for (let i = 0; i < H; i++) if (water[i]) { const o = i * 3; groundRaw[o] = WATER_RGB[0]; groundRaw[o + 1] = WATER_RGB[1]; groundRaw[o + 2] = WATER_RGB[2]; }
+  const seenB = new Uint8Array(H);
+  const blobs = [];
+  let scrubbed = 0, skippedWater = 0;
+  for (let i = 0; i < H; i++) {
+    if (!roof[i] || cover[i] || seenB[i]) continue;
+    let sp = 0, n = 0, cntW = 0;
+    stack[sp++] = i; seenB[i] = 1;
+    while (sp) {
+      const p = stack[--sp]; comp[n++] = p; if (wreg[p]) cntW++;
+      const x = p % W, y = (p - x) / W;
+      if (x > 0) { const q = p - 1; if (roof[q] && !cover[q] && !seenB[q]) { seenB[q] = 1; stack[sp++] = q; } }
+      if (x < 1023) { const q = p + 1; if (roof[q] && !cover[q] && !seenB[q]) { seenB[q] = 1; stack[sp++] = q; } }
+      if (y > 0) { const q = p - 1024; if (roof[q] && !cover[q] && !seenB[q]) { seenB[q] = 1; stack[sp++] = q; } }
+      if (y < 1023) { const q = p + 1024; if (roof[q] && !cover[q] && !seenB[q]) { seenB[q] = 1; stack[sp++] = q; } }
+    }
+    if (cntW >= 0.35 * n) { skippedWater += n; continue; }
     if (n < MIN_BLOB_PX) {
       for (let j = 0; j < n; j++) { const o = comp[j] * 3; groundRaw[o] = EARTH[0]; groundRaw[o + 1] = EARTH[1]; groundRaw[o + 2] = EARTH[2]; }
       scrubbed += n;
@@ -475,7 +526,7 @@ function cleanCellRgb(groundRaw, coverRaw, MPP) {
     const h = Math.max(4, Math.min(32, pseudoHeight(areaM2, elong, hv)));
     blobs.push({ corners, cx: mx, cy: my, h, tone });
   }
-  return { scrubbed, blobs };
+  return { scrubbed, blobs, water: wreg, skippedWater };
 }
 
 function paintedTonesForLayer(origRaw, layer, sc) {
@@ -697,7 +748,7 @@ async function renderCell(x14, y14) {
 
   const feats = [];
   const cleanedCells = [];
-  let totalScrubbed = 0, totalBlobs = 0;
+  let totalScrubbed = 0, totalBlobs = 0, totalSkippedOverture = 0;
   const tFeat0 = tnow();
   for (let gy = -1; gy <= 1; gy++) for (let gx = -1; gx <= 1; gx++) {
     const tx = x14 + gx, ty = y14 + gy;
@@ -729,6 +780,50 @@ async function renderCell(x14, y14) {
         if (pa.y < by0) by0 = pa.y; if (pa.y > by1) by1 = pa.y;
       }
       const cx = sx / outer.length, cy = sy / outer.length;
+      const lx = cx - ox, ly = cy - oy;
+      if (clean && clean.water) {
+        const wm = clean.water;
+        const wix = Math.floor(lx), wiy = Math.floor(ly);
+        let skipW = wix >= 0 && wix < 1024 && wiy >= 0 && wiy < 1024 && wm[wiy * 1024 + wix] === 1;
+        if (!skipW) {
+          const bx0c = Math.max(0, Math.floor(bx0 - ox)), bx1c = Math.min(1023, Math.ceil(bx1 - ox));
+          const by0c = Math.max(0, Math.floor(by0 - oy)), by1c = Math.min(1023, Math.ceil(by1 - oy));
+          if (bx1c >= bx0c && by1c >= by0c) {
+            const px0 = Math.max(0, bx0c - 8), px1 = Math.min(1023, bx1c + 8), py0 = Math.max(0, by0c - 8), py1 = Math.min(1023, by1c + 8);
+            let anyW = false;
+            for (let yy = py0; yy <= py1 && !anyW; yy += 2) for (let xx = px0; xx <= px1; xx += 2) if (wm[yy * 1024 + xx]) { anyW = true; break; }
+            if (anyW) {
+              let tot = 0, wc = 0;
+              for (let yy = by0c; yy <= by1c; yy += 2) for (let xx = bx0c; xx <= bx1c; xx += 2) { tot++; if (wm[yy * 1024 + xx]) wc++; }
+              if (tot >= 4 && wc / tot > 0.5) skipW = true;
+              if (!skipW) {
+                let rTot = 0, rWater = 0;
+                const ori = area2 > 0 ? 1 : -1;
+                for (let k2 = 0; k2 < outer.length; k2++) {
+                  const pa = outer[k2], pb = outer[(k2 + 1) % outer.length];
+                  const ax = pa.x - ox, ay = pa.y - oy, bx2 = pb.x - ox, by2 = pb.y - oy;
+                  const ex = bx2 - ax, ey = by2 - ay, el = Math.hypot(ex, ey);
+                  if (el < 0.5) continue;
+                  const nx = ori > 0 ? ey / el : -ey / el, ny = ori > 0 ? -ex / el : ex / el;
+                  const nS = Math.max(1, Math.round(el / 4));
+                  for (let j = 0; j < nS; j++) {
+                    const t2 = (j + 0.5) / nS;
+                    const mx2 = ax + ex * t2, my2 = ay + ey * t2;
+                    for (let di = 0; di < 2; di++) {
+                      const d = di === 0 ? 4 : 8;
+                      const sxp = Math.round(mx2 + nx * d), syp = Math.round(my2 + ny * d);
+                      if (sxp < 0 || sxp >= 1024 || syp < 0 || syp >= 1024) continue;
+                      rTot++; if (wm[syp * 1024 + sxp]) rWater++;
+                    }
+                  }
+                }
+                if (rTot >= 4 && rWater / rTot > 0.52) skipW = true;
+              }
+            }
+          }
+        }
+        if (skipW) { totalSkippedOverture++; continue; }
+      }
       const areaM2 = Math.abs(area2) / 2 * MPP * MPP;
       const bw = bx1 - bx0, bh = by1 - by0;
       const p = ft.properties || {};

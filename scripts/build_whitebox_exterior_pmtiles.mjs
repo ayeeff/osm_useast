@@ -358,6 +358,59 @@ async function main() {
       for (let yy = 0; yy < 512; yy++) data.copy(base, ((qy * 512 + yy) * 1024 + qx * 512) * 3, yy * 512 * 3, (yy + 1) * 512 * 3);
     }
 
+    // 1b) water-like mask of the (already water-cleaned) whitebox-topdown base.
+    //     Blue pixels are water (deep blue after gradeV2, also catches darker shadowed water); every
+    //     non-solid land patch (painted boats/ships/piers/crossing lines that sit on the water) is
+    //     folded into the water region exactly like the whitebox cleanup does, so Overture footprints
+    //     that sit on the river are skipped here too.
+    const wmask = new Uint8Array(1024 * 1024);
+    {
+      const BW = 1024, BH = 1024, HH = BW * BH;
+      const w0 = new Uint8Array(HH), land = new Uint8Array(HH);
+      for (let i = 0; i < HH; i++) {
+        const r0 = base[i * 3], g0 = base[i * 3 + 1], b0 = base[i * 3 + 2];
+        if (b0 > r0 + 30 && b0 > g0 - 5 && b0 > 105) w0[i] = 1; else land[i] = 1;
+      }
+      const boxIntegral = (m) => {
+        const I = new Uint32Array((BW + 1) * (BH + 1));
+        for (let y = 0; y < BH; y++) { let row = 0; const o = (y + 1) * (BW + 1), op = y * (BW + 1); for (let x = 0; x < BW; x++) { row += m[y * BW + x]; I[o + x + 1] = I[op + x + 1] + row; } }
+        return I;
+      };
+      const sumBox = (I, x0, y0, x1, y1) => I[(y1 + 1) * (BW + 1) + (x1 + 1)] - I[y0 * (BW + 1) + (x1 + 1)] - I[(y1 + 1) * (BW + 1) + x0] + I[y0 * (BW + 1) + x0];
+      const K = 2;
+      const IL = boxIntegral(land);
+      const core = new Uint8Array(HH);
+      for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) {
+        const x0 = Math.max(0, x - K), x1 = Math.min(BW - 1, x + K), y0 = Math.max(0, y - K), y1 = Math.min(BH - 1, y + K);
+        if (sumBox(IL, x0, y0, x1, y1) === (x1 - x0 + 1) * (y1 - y0 + 1)) core[y * BW + x] = 1;
+      }
+      const seenC = new Uint8Array(HH), keepCore = new Uint8Array(HH);
+      const stack = new Int32Array(HH), comp = new Int32Array(HH);
+      for (let i = 0; i < HH; i++) {
+        if (!core[i] || seenC[i]) continue;
+        let sp = 0, n = 0, touch = false;
+        stack[sp++] = i; seenC[i] = 1;
+        while (sp) {
+          const p = stack[--sp]; comp[n++] = p;
+          const x = p % BW, y = (p - x) / BW;
+          if (x === 0 || x === BW - 1 || y === 0 || y === BH - 1) touch = true;
+          if (x > 0) { const q = p - 1; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+          if (x < BW - 1) { const q = p + 1; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+          if (y > 0) { const q = p - BW; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+          if (y < BH - 1) { const q = p + BW; if (core[q] && !seenC[q]) { seenC[q] = 1; stack[sp++] = q; } }
+        }
+        if (touch || n >= 20000) for (let j = 0; j < n; j++) keepCore[comp[j]] = 1;
+      }
+      const IK = boxIntegral(keepCore);
+      const D = K + 1;
+      const solid = new Uint8Array(HH);
+      for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) {
+        const x0 = Math.max(0, x - D), x1 = Math.min(BW - 1, x + D), y0 = Math.max(0, y - D), y1 = Math.min(BH - 1, y + D);
+        if (sumBox(IK, x0, y0, x1, y1) > 0) solid[y * BW + x] = 1;
+      }
+      for (let i = 0; i < HH; i++) if (w0[i] || (land[i] && !solid[i])) wmask[i] = 1;
+    }
+
     // 2) Overture footprints from the 3x3 neighbourhood, grouped per building id and merged back into
     //    one whole polygon (seam-free skinning across z14 cell borders).
     const lat = (tileLat(y14, 14) + tileLat(y14 + 1, 14)) / 2;
@@ -403,9 +456,54 @@ async function main() {
         [bx0, by0, bx1, by1] = m.bbox;
       }
       const outer = rings[0];
-      let sx = 0, sy = 0;
-      for (const pa of outer) { sx += pa.x; sy += pa.y; }
+      let sx = 0, sy = 0, area2 = 0;
+      for (let k2 = 0; k2 < outer.length; k2++) {
+        const pa = outer[k2], pb = outer[(k2 + 1) % outer.length];
+        sx += pa.x; sy += pa.y; area2 += pa.x * pb.y - pb.x * pa.y;
+      }
       const cx = sx / outer.length, cy = sy / outer.length;
+      {
+        const cix = Math.floor(cx), ciy = Math.floor(cy);
+        let skipW = cix >= 0 && cix < 1024 && ciy >= 0 && ciy < 1024 && wmask[ciy * 1024 + cix] === 1;
+        if (!skipW) {
+          const wx0 = Math.max(0, Math.floor(bx0)), wx1 = Math.min(1023, Math.ceil(bx1));
+          const wy0 = Math.max(0, Math.floor(by0)), wy1 = Math.min(1023, Math.ceil(by1));
+          if (wx1 >= wx0 && wy1 >= wy0) {
+            const px0 = Math.max(0, wx0 - 8), px1 = Math.min(1023, wx1 + 8), py0 = Math.max(0, wy0 - 8), py1 = Math.min(1023, wy1 + 8);
+            let anyW = false;
+            for (let yy = py0; yy <= py1 && !anyW; yy += 2) for (let xx = px0; xx <= px1; xx += 2) if (wmask[yy * 1024 + xx]) { anyW = true; break; }
+            if (anyW) {
+              let tot = 0, wc = 0;
+              for (let yy = wy0; yy <= wy1; yy += 2) for (let xx = wx0; xx <= wx1; xx += 2) { tot++; if (wmask[yy * 1024 + xx]) wc++; }
+              if (tot >= 6 && wc / tot > 0.5) skipW = true;
+              if (!skipW) {
+                let rTot = 0, rWater = 0;
+                const ori = area2 > 0 ? 1 : -1;
+                for (let k2 = 0; k2 < outer.length; k2++) {
+                  const pa = outer[k2], pb = outer[(k2 + 1) % outer.length];
+                  const ax = pa.x, ay = pa.y, bx2 = pb.x, by2 = pb.y;
+                  const ex = bx2 - ax, ey = by2 - ay, el = Math.hypot(ex, ey);
+                  if (el < 0.5) continue;
+                  const nx = ori > 0 ? ey / el : -ey / el, ny = ori > 0 ? -ex / el : ex / el;
+                  const nS = Math.max(1, Math.round(el / 4));
+                  for (let j = 0; j < nS; j++) {
+                    const t2 = (j + 0.5) / nS;
+                    const mx2 = ax + ex * t2, my2 = ay + ey * t2;
+                    for (let di = 0; di < 2; di++) {
+                      const d = di === 0 ? 4 : 8;
+                      const sxp = Math.round(mx2 + nx * d), syp = Math.round(my2 + ny * d);
+                      if (sxp < 0 || sxp >= 1024 || syp < 0 || syp >= 1024) continue;
+                      rTot++; if (wmask[syp * 1024 + sxp]) rWater++;
+                    }
+                  }
+                }
+                if (rTot >= 4 && rWater / rTot > 0.52) skipW = true;
+              }
+            }
+          }
+        }
+        if (skipW) continue;
+      }
       const areaM2 = outerArea * MPP * MPP;
       const bw = bx1 - bx0, bh = by1 - by0;
       const p = g.props || {};

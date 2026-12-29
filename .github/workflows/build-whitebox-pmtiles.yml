@@ -55,12 +55,17 @@ on:
           - v2
           - v1
       rebuild_styles:
-        description: "Topdown only: automatically rebuild all 5 linked style PMTiles (isometric, sinosphere, rainforest, magical, cyberpunk)"
+        description: "Topdown only: incrementally update existing linked style PMTiles (isometric, sinosphere, rainforest, magical, cyberpunk) via update-style-pmtiles.mjs"
         required: false
         default: true
         type: boolean
       styles_only:
-        description: "Skip whitebox-topdown build and only rebuild the 5 linked style PMTiles for the selected cities"
+        description: "Skip whitebox-topdown build and only run incremental style updates for existing styles of the selected cities"
+        required: false
+        default: false
+        type: boolean
+      full_style_update:
+        description: "Re-render all cells in existing styles instead of only changed whitebox cells"
         required: false
         default: false
         type: boolean
@@ -227,37 +232,54 @@ jobs:
     needs: [plan, build, merge]
     if: ${{ always() && inputs.view == 'topdown' && inputs.rebuild_styles && needs.plan.outputs.has_rebuilt_cities == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.merge.result == 'success' || needs.merge.result == 'skipped') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     outputs:
       workers_json: ${{ steps.plan.outputs.workers_json }}
       assembles_json: ${{ steps.plan.outputs.assembles_json }}
       has_styles: ${{ steps.plan.outputs.has_styles }}
     steps:
-      - name: Plan linked style PMTiles matrix (isometric, sinosphere, rainforest, magical, cyberpunk)
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-save --no-audit --no-fund pmtiles @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Diff whitebox changes and plan incremental style updates (existing styles only)
         id: plan
         env:
           REBUILT_CITIES: ${{ needs.plan.outputs.rebuilt_cities_json }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: globe
         run: |
           node --input-type=module -e '
             import fs from "node:fs";
-            const STYLES = ["isometric", "sinosphere", "rainforest", "magical", "cyberpunk"];
+            import { execFileSync } from "node:child_process";
             const cities = JSON.parse(process.env.REBUILT_CITIES || "[]");
-            // Keep total worker matrix <= 200 (GitHub Actions limit is 256)
-            const parts = Math.max(1, Math.min(8, Math.floor(200 / Math.max(1, cities.length * STYLES.length))));
-            const workers = [];
-            const assembles = [];
+            const fullFlag = "${{ inputs.full_style_update }}" === "true" ? ["--full"] : [];
+            const plans = [];
             for (const city of cities) {
-              for (const style of STYLES) {
-                for (let part = 0; part < parts; part++) {
-                  workers.push({ city, style, part, parts });
-                }
-                assembles.push({ city, style, parts });
+              const out = execFileSync(process.execPath, [
+                "scripts/update-style-pmtiles.mjs", "--plan", "--slug", city, "--run-id", "${{ github.run_id }}", ...fullFlag
+              ], { encoding: "utf8" }).trim().split(/\r?\n/).pop();
+              const p = JSON.parse(out);
+              console.log(`[plan_styles] ${city}: existing=[${p.existingStyles.join(",")}] dirty=${p.dirtyCount}/${p.totalCells} fallbackFull=${p.isFullFallback}`);
+              if (p.existingStyles.length > 0 && p.dirtyCount > 0) plans.push(p);
+            }
+            const totalPairs = plans.reduce((s, p) => s + p.existingStyles.length, 0);
+            const parts = Math.max(1, Math.min(8, Math.floor(200 / Math.max(1, totalPairs))));
+            const workers = [], assembles = [];
+            for (const p of plans) {
+              const pShards = Math.max(1, Math.min(parts, Math.ceil(p.dirtyCount / 25)));
+              for (const style of p.existingStyles) {
+                for (let part = 0; part < pShards; part++) workers.push({ city: p.slug, style, part, parts: pShards });
+                assembles.push({ city: p.slug, style, parts: pShards });
               }
             }
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "workers_json=" + JSON.stringify(workers) + "\n");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "assembles_json=" + JSON.stringify(assembles) + "\n");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_styles=" + (workers.length > 0 ? "true" : "false") + "\n");
-            console.log(`Planned ${assembles.length} linked style builds (${parts} shards each, ${workers.length} worker jobs) for: ${cities.join(", ")}`);
+            console.log(`Planned ${assembles.length} incremental style updates (${workers.length} worker jobs)`);
           '
 
   style_workers:
@@ -281,22 +303,12 @@ jobs:
         with:
           node-version: "22"
       - run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
-      - name: Render ${{ matrix.entry.style }} shard ${{ matrix.entry.part }}/${{ matrix.entry.parts }} for ${{ matrix.entry.city }}
+      - name: Update ${{ matrix.entry.style }} dirty shard ${{ matrix.entry.part }}/${{ matrix.entry.parts }} for ${{ matrix.entry.city }}
         run: |
-          STYLE="${{ matrix.entry.style }}"
-          if [ "$STYLE" = "isometric" ]; then
-            node --dns-result-order=ipv4first scripts/isometric/build-isometric-pmtiles.mjs \
-              --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
-          elif [ "$STYLE" = "sinosphere" ]; then
-            node --dns-result-order=ipv4first scripts/sinosphere/build-sinosphere-pmtiles.mjs \
-              --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
-          else
-            node --dns-result-order=ipv4first scripts/artstyle/build-artstyle-pmtiles.mjs \
-              --worker --style "$STYLE" --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
-          fi
+          node --dns-result-order=ipv4first scripts/update-style-pmtiles.mjs \
+            --worker --slug "${{ matrix.entry.city }}" --style "${{ matrix.entry.style }}" \
+            --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
+            --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
 
   style_assemble:
     needs: [plan_styles, style_workers]
@@ -319,19 +331,8 @@ jobs:
         with:
           node-version: "22"
       - run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
-      - name: Assemble, backup, and upload ${{ matrix.entry.city }}-${{ matrix.entry.style }}.pmtiles
+      - name: Splice, backup, and upload ${{ matrix.entry.city }}-${{ matrix.entry.style }}.pmtiles
         run: |
-          STYLE="${{ matrix.entry.style }}"
-          if [ "$STYLE" = "isometric" ]; then
-            node --dns-result-order=ipv4first scripts/isometric/build-isometric-pmtiles.mjs \
-              --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
-          elif [ "$STYLE" = "sinosphere" ]; then
-            node --dns-result-order=ipv4first scripts/sinosphere/build-sinosphere-pmtiles.mjs \
-              --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
-          else
-            node --dns-result-order=ipv4first scripts/artstyle/build-artstyle-pmtiles.mjs \
-              --assemble --style "$STYLE" --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
-          fi
+          node --dns-result-order=ipv4first scripts/update-style-pmtiles.mjs \
+            --assemble --slug "${{ matrix.entry.city }}" --style "${{ matrix.entry.style }}" \
+            --parts ${{ matrix.entry.parts }} --run-id "${{ github.run_id }}"

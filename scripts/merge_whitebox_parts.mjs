@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PMTiles, tileIdToZxy } from "pmtiles";
 import {
-  S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand,
+  S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand, CopyObjectCommand,
   CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand,
   DeleteObjectsCommand,
 } from "@aws-sdk/client-s3";
@@ -216,6 +216,16 @@ console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} M
 }
 
 if (args.upload) {
+  if (TOPDOWN) {
+    const prevSz = await headObjectSize(s3, OUT_KEY);
+    if (prevSz > 1000) {
+      const prevKey = `backups/pmtiles/prev/${CITY}-whitebox-topdown.pmtiles`;
+      try {
+        await s3.send(new CopyObjectCommand({ Bucket: BUCKET, CopySource: `${BUCKET}/${OUT_KEY}`, Key: prevKey }));
+        console.log(`SNAPSHOT PREV WHITEBOX: ${BUCKET}/${OUT_KEY} -> ${BUCKET}/${prevKey}`);
+      } catch (e) { console.log(`WARN prev whitebox snapshot failed: ${e.name || e.message}`); }
+    }
+  }
   await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles");
   if (!args.keepParts) {
     const keys = Array.from({ length: N }, (_, i) => partKey(i));

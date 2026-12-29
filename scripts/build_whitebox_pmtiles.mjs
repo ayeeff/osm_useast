@@ -30,7 +30,7 @@ import { PMTiles, tileIdToZxy } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";
 import Pbf from "pbf";
 import {
-  S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand,
+  S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand, CopyObjectCommand,
   CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
 import { PmtilesSpoolWriter } from "./lib/pmtiles_v3_spool_writer.mjs";
@@ -1410,22 +1410,21 @@ console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} M
 }
 
 if (args.upload) {
+  if (TOPDOWN && SHARDS === 1) {
+    const prevSz = await headObjectSize(s3, OUT_KEY);
+    if (prevSz > 1000) {
+      const prevKey = `backups/pmtiles/prev/${CITY}-whitebox-topdown.pmtiles`;
+      try {
+        await s3.send(new CopyObjectCommand({ Bucket: BUCKET, CopySource: `${BUCKET}/${OUT_KEY}`, Key: prevKey }));
+        console.log(`SNAPSHOT PREV WHITEBOX: ${BUCKET}/${OUT_KEY} -> ${BUCKET}/${prevKey}`);
+      } catch (e) { console.log(`WARN prev whitebox snapshot failed: ${e.name || e.message}`); }
+    }
+  }
   await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles");
   if (TOPDOWN && SHARDS === 1 && args.rebuildStyles) {
-    const runId = `wb-${Date.now()}`;
-    for (const style of LINKED_STYLES) {
-      const script = style === "isometric"
-        ? path.join(SCRIPT_DIR, "isometric", "build-isometric-pmtiles.mjs")
-        : style === "sinosphere"
-        ? path.join(SCRIPT_DIR, "sinosphere", "build-sinosphere-pmtiles.mjs")
-        : path.join(SCRIPT_DIR, "artstyle", "build-artstyle-pmtiles.mjs");
-      const styleArgs = (style === "isometric" || style === "sinosphere") ? [] : ["--style", style];
-      console.log(`[${CITY}] rebuilding linked style "${style}" (${args.styleParts} parts)...`);
-      for (let p = 0; p < args.styleParts; p++) {
-        execFileSync(process.execPath, [script, "--worker", ...styleArgs, "--slug", CITY, "--part", String(p), "--parts", String(args.styleParts), "--run-id", runId, "--seed", String(args.styleSeed), "--quality", String(args.styleQuality)], { stdio: "inherit" });
-      }
-      execFileSync(process.execPath, [script, "--assemble", ...styleArgs, "--slug", CITY, "--parts", String(args.styleParts), "--run-id", runId, "--seed", String(args.styleSeed), "--quality", String(args.styleQuality)], { stdio: "inherit" });
-    }
+    const updater = path.join(SCRIPT_DIR, "update-style-pmtiles.mjs");
+    console.log(`[${CITY}] running incremental style updater for existing linked styles...`);
+    execFileSync(process.execPath, [updater, "--all", "--slug", CITY, "--parts", String(args.styleParts), "--seed", String(args.styleSeed), "--quality", String(args.styleQuality)], { stdio: "inherit" });
   }
 }
 if (WB_PROFILE) { console.log("PROFILE (ms sum across " + doneN + " cells):", Object.entries(PROF).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + "=" + (v / 1000).toFixed(1) + "s").join(" ")); }

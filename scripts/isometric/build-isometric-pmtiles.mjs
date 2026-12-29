@@ -23,7 +23,7 @@ const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, concurrency: 4 };
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, concurrency: 4, cellsFile: "", shardKey: "" };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -34,6 +34,8 @@ function parseArgs(argv) {
     else if (k === "--quality") { a.quality = Number(v); i++; }
     else if (k === "--chunk") { a.chunk = Number(v); i++; }
     else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
+    else if (k === "--cells-file") { a.cellsFile = v; i++; }
+    else if (k === "--shard-key") { a.shardKey = v; i++; }
     else if (k === "--worker") a.worker = true;
     else if (k === "--assemble") a.assemble = true;
   }
@@ -260,10 +262,11 @@ async function runWorker(A) {
   const sz = await downloadR2(s3, srcKey, wbPath);
   console.log(`[part ${A.part}/${A.parts}] downloaded ${(sz / 1e6).toFixed(1)} MB`);
 
-  const { cells } = await enumerateSourceTiles(wbPath);
+  const { cells: allCells } = await enumerateSourceTiles(wbPath);
+  const cells = A.cellsFile ? JSON.parse(fs.readFileSync(A.cellsFile, "utf8")) : allCells;
   const myCells = [];
   for (let i = 0; i < cells.length; i++) if (Math.floor(i / A.chunk) % A.parts === A.part) myCells.push(cells[i]);
-  console.log(`[part ${A.part}/${A.parts}] total cells=${cells.length}, assigned=${myCells.length}`);
+  console.log(`[part ${A.part}/${A.parts}] total cells=${cells.length}${A.cellsFile ? " (filtered)" : ""}, assigned=${myCells.length}`);
 
   const wbSrc = new FdSource(wbPath);
   const pmWB = new PMTiles(wbSrc);
@@ -534,7 +537,7 @@ async function runWorker(A) {
   fs.closeSync(sfd);
   wbSrc.close();
 
-  const shardKey = `tmp/isometric-build/${A.slug}/${A.runId}/part-${A.part}.bin`;
+  const shardKey = A.shardKey || `tmp/isometric-build/${A.slug}/${A.runId}/part-${A.part}.bin`;
   console.log(`[part ${A.part}] uploading ${tilesWritten} tiles (${(fs.statSync(shardPath).size / 1e6).toFixed(1)} MB) -> r2:${BUCKET}/${shardKey} (${((Date.now() - tStart) / 1000).toFixed(0)}s)`);
   await uploadR2File(s3, shardKey, shardPath);
 }

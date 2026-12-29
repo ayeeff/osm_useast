@@ -51,7 +51,7 @@ const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 24 });
 function parseArgs(argv) {
   const out = {
     city: "", workDir: "work/whitebox", concurrency: 6, quality: 82, gap: 2.2,
-    upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", localBuildings: "",
+    upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", satellite: "", localBuildings: "",
     overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
     view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
     wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22, look: "v2",
@@ -70,6 +70,7 @@ function parseArgs(argv) {
     else if (a === "--only") out.only = argv[++i];
     else if (a === "--z14-box") out.z14box = argv[++i].split(",").map(Number);
     else if (a === "--proxyinput") out.proxyinput = argv[++i];
+    else if (a === "--satellite") out.satellite = argv[++i];
     else if (a === "--local-buildings") out.localBuildings = argv[++i];
     else if (a === "--overture-url") out.overtureUrl = argv[++i];
     else if (a === "--parts") out.parts = Math.max(1, Number(argv[++i]) || 1);
@@ -226,7 +227,7 @@ const GAP_COLOR = "rgb(" + EARTH.join(",") + ")";
 const WALL_LEVELS = 8;
 const ROOF_TONES = [[214, 92, 58], [79, 93, 115], [217, 164, 78], [184, 82, 76], [124, 134, 148], [92, 104, 120], [148, 140, 128], [194, 143, 82]];
 const ROOF_TOL = 42;
-const MIN_BLOB_PX = 8;
+const MIN_BLOB_PX = 28;
 const wallRgb = (t) => { const lo = [48, 45, 41], hi = [104, 98, 88]; return lo.map((v, i) => Math.round(v + (hi[i] - v) * t)); };
 const wallRgbTop = (t) => { const lo = [92, 85, 76], hi = [152, 138, 120]; return lo.map((v, i) => Math.round(v + (hi[i] - v) * t)); };
 const footprintM = (z, lat) => (360 / 2 ** z) * 111320 * Math.cos((lat * Math.PI) / 180);
@@ -288,9 +289,9 @@ function stampDisc(buf, cx, cy, rad, rgb, alpha) {
     buf[o + 2] = Math.round(buf[o + 2] + (rgb[2] - buf[o + 2]) * a);
   }
 }
-function roofV2Color(baseHex, rnd) {
+function roofV2Color(baseHex, rnd, isLarge = false) {
   const base = V2_ROOF_MAP[baseHex] || V2_ROOF_EXTRAS[Math.floor(rnd() * V2_ROOF_EXTRAS.length)];
-  const pickExtra = rnd() < 0.16;
+  const pickExtra = !isLarge && rnd() < 0.16;
   const src = pickExtra ? V2_ROOF_EXTRAS[Math.floor(rnd() * V2_ROOF_EXTRAS.length)] : base;
   const jitter = 0.84 + rnd() * 0.20;
   const warm = rnd() < 0.4 ? 1.04 : 1.0;
@@ -299,7 +300,7 @@ function roofV2Color(baseHex, rnd) {
   return [0, 1, 2].map((i) => Math.round((mean + (src[i] - mean) * sat) * jitter * (i === 0 ? warm : 1) * (i === 2 ? 0.96 : 1)));
 }
 
-function enhanceGroundV2(buf, x14, y14) {
+function enhanceGroundV2(buf, x14, y14, satRaw = null) {
   const W = 1024, H = 1024, N = W * H;
   const cls = new Uint8Array(N);
   const water = new Float32Array(N), veg = new Float32Array(N);
@@ -325,6 +326,16 @@ function enhanceGroundV2(buf, x14, y14) {
     return out;
   };
   const waterAvg = boxBlur(water);
+  const vegAvg = boxBlur(veg);
+  // Promote pitch-black / very-dark noise dots & dashed tunnel lines embedded in parks/woodland or water
+  // so they render as natural shaded foliage / clean water instead of black holes or jagged lines.
+  for (let i = 0; i < N; i++) {
+    if (cls[i] !== 0) continue;
+    const o = i * 3, r = buf[o], g = buf[o + 1], b = buf[o + 2];
+    const mx = Math.max(r, g, b);
+    if ((mx < 75 || (b > r + 10 && mx < 115)) && vegAvg[i] > 0.30) { cls[i] = 2; veg[i] = 1; }
+    else if (mx < 65 && waterAvg[i] > 0.30) { cls[i] = 1; water[i] = 1; }
+  }
   const hashNoise = (x, y) => {
     let h = (Math.imul(x * 374761393 + y * 668265263 + x14 * 7919 + y14 * 104729, 1274126177)) >>> 0;
     h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
@@ -349,9 +360,27 @@ function enhanceGroundV2(buf, x14, y14) {
         }
       } else if (c === 2) {
         vegCount++;
-        const t = Math.max(0, Math.min(1, ((g - 135) / 90) + hashNoise(x >> 4, y >> 4) * 0.35 + 0.15));
-        const dark = [104, 136, 80], light = [172, 192, 124];
-        for (let ch = 0; ch < 3; ch++) buf[o + ch] = Math.max(0, Math.min(255, Math.round(dark[ch] + (light[ch] - dark[ch]) * t + n * 0.6)));
+        if (satRaw) {
+          const sr = satRaw[o], sg = satRaw[o + 1], sb = satRaw[o + 2];
+          const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+          // Map real satellite luminance (dark forest ~26 -> bright meadow ~104) to 3-stop stylized palette
+          const t = Math.max(0, Math.min(1, (sLum - 26) / 78));
+          const deep = [62, 92, 52], mid = [118, 148, 84], light = [174, 192, 118];
+          const soil = [168, 152, 114];
+          // Warm/tan dirt tracks, ploughed fields, dry heath & clearings
+          const soilMix = Math.max(0, Math.min(0.72, ((sr - sg + 6) / 34) * Math.max(0, Math.min(1, (sLum - 45) / 55))));
+          for (let ch = 0; ch < 3; ch++) {
+            const base = t < 0.5
+              ? deep[ch] + (mid[ch] - deep[ch]) * (t * 2)
+              : mid[ch] + (light[ch] - mid[ch]) * ((t - 0.5) * 2);
+            const col = base * (1 - soilMix) + soil[ch] * soilMix;
+            buf[o + ch] = Math.max(0, Math.min(255, Math.round(col + n * 0.45)));
+          }
+        } else {
+          const t = Math.max(0, Math.min(1, ((g - 135) / 90) + hashNoise(x >> 4, y >> 4) * 0.35 + 0.15));
+          const dark = [104, 136, 80], light = [172, 192, 124];
+          for (let ch = 0; ch < 3; ch++) buf[o + ch] = Math.max(0, Math.min(255, Math.round(dark[ch] + (light[ch] - dark[ch]) * t + n * 0.6)));
+        }
       } else if (c === 3) {
         const lum = (r + g + b) / 765;
         const tgt = [196, 191, 179];
@@ -365,17 +394,68 @@ function enhanceGroundV2(buf, x14, y14) {
       }
     }
   }
-  // tree canopies scattered inside vegetation areas
+  // Soften harsh 1-2px black/white dashed rail-track & bridge-deck static on cls===0 pixels
+  // without blurring normal smooth roads, plazas, water, or vegetation.
+  const snap = Buffer.from(buf);
+  for (let y = 1; y < H - 1; y++) {
+    for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      if (cls[i] !== 0) continue;
+      const o = i * 3;
+      const r0 = snap[o], g0 = snap[o + 1], b0 = snap[o + 2];
+      const lum0 = 0.299 * r0 + 0.587 * g0 + 0.114 * b0;
+      let sr = 0, sg = 0, sb = 0, cnt = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const j = (y + dy) * W + (x + dx);
+          if (cls[j] !== 0) continue;
+          const jo = j * 3;
+          sr += snap[jo]; sg += snap[jo + 1]; sb += snap[jo + 2]; cnt++;
+        }
+      }
+      if (cnt < 4) continue;
+      const ar = sr / cnt, ag = sg / cnt, ab = sb / cnt;
+      const alum = 0.299 * ar + 0.587 * ag + 0.114 * ab;
+      if (Math.abs(lum0 - alum) > 32) {
+        buf[o] = Math.round(r0 * 0.30 + ar * 0.70);
+        buf[o + 1] = Math.round(g0 * 0.30 + ag * 0.70);
+        buf[o + 2] = Math.round(b0 * 0.30 + ab * 0.70);
+      }
+    }
+  }
+  // tree canopies scattered inside vegetation areas (guided by real satellite woodland/hedgerow darkness when available)
   const rng = mulberry32(hashInt(x14 * 13 + 1, y14 * 17 + 9));
-  const nTrees = Math.min(9000, Math.round(vegCount / 42));
+  const nTrees = satRaw
+    ? Math.min(18000, Math.round(vegCount / 22))
+    : Math.min(9000, Math.round(vegCount / 42));
   for (let k = 0; k < nTrees; k++) {
     const x = rng() * W, y = rng() * H;
-    if (cls[Math.floor(y) * W + Math.floor(x)] !== 2) { rng(); rng(); continue; }
-    const rad = 1.8 + rng() * 2.6;
-    const tint = rng();
-    stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [50, 70, 38], 0.28);
-    stampDisc(buf, x, y, rad, [84 + tint * 32, 118 + tint * 28, 60 + tint * 16], 0.86);
-    stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [144, 170, 100], 0.34);
+    const pi = Math.floor(y) * W + Math.floor(x);
+    if (cls[pi] !== 2) { rng(); rng(); continue; }
+    const radRoll = rng(), tint = rng();
+    if (satRaw) {
+      const so = pi * 3;
+      const sr = satRaw[so], sg = satRaw[so + 1], sb = satRaw[so + 2];
+      const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+      const soilMix = Math.max(0, Math.min(1, ((sr - sg + 6) / 34) * Math.max(0, Math.min(1, (sLum - 45) / 55))));
+      if (soilMix > 0.32) continue; // keep dirt tracks, clearings & ploughed fields open
+      const forestProb = Math.max(0.015, Math.min(1, (78 - sLum) / 48));
+      if (rng() > forestProb) continue;
+      const deepness = Math.max(0, Math.min(1, (65 - sLum) / 40));
+      const rad = 1.9 + radRoll * (2.4 + deepness * 1.4);
+      stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [36, 54, 30], 0.32);
+      const cr = Math.round((56 + tint * 28) + (1 - deepness) * 24);
+      const cg = Math.round((86 + tint * 28) + (1 - deepness) * 28);
+      const cb = Math.round((46 + tint * 16) + (1 - deepness) * 14);
+      stampDisc(buf, x, y, rad, [cr, cg, cb], 0.88);
+      stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [cr + 34, cg + 34, cb + 20], 0.30);
+    } else {
+      const rad = 1.8 + radRoll * 2.6;
+      stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [50, 70, 38], 0.28);
+      stampDisc(buf, x, y, rad, [84 + tint * 32, 118 + tint * 28, 60 + tint * 16], 0.86);
+      stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [144, 170, 100], 0.34);
+    }
   }
   return buf;
 }
@@ -488,7 +568,7 @@ function cleanCellRgb(groundRaw, coverRaw, MPP) {
     if (touch || n >= 20000) for (let j = 0; j < n; j++) keepCore[comp[j]] = 1;
   }
   const IK = boxIntegral(keepCore);
-  const D = K + 1;
+  const D = K;
   const solid = new Uint8Array(H);
   for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
     const x0 = Math.max(0, x - D), x1 = Math.min(W - 1, x + D), y0 = Math.max(0, y - D), y1 = Math.min(W - 1, y + D);
@@ -496,9 +576,9 @@ function cleanCellRgb(groundRaw, coverRaw, MPP) {
   }
   const wreg = new Uint8Array(H);
   for (let i = 0; i < H; i++) if (water[i] || (land[i] && !solid[i])) wreg[i] = 1;
-  // normalise true water pixels so enhanceGroundV2 regenerates a clean water surface
+  // normalise true water pixels AND isolated non-solid waterborne specks/boats so enhanceGroundV2 regenerates a clean water surface
   const WATER_RGB = [72, 142, 196];
-  for (let i = 0; i < H; i++) if (water[i]) { const o = i * 3; groundRaw[o] = WATER_RGB[0]; groundRaw[o + 1] = WATER_RGB[1]; groundRaw[o + 2] = WATER_RGB[2]; }
+  for (let i = 0; i < H; i++) if (wreg[i]) { const o = i * 3; groundRaw[o] = WATER_RGB[0]; groundRaw[o + 1] = WATER_RGB[1]; groundRaw[o + 2] = WATER_RGB[2]; }
   const seenB = new Uint8Array(H);
   const blobs = [];
   let scrubbed = 0, skippedWater = 0;
@@ -536,7 +616,14 @@ function cleanCellRgb(groundRaw, coverRaw, MPP) {
     const fillRatio = n / Math.max(1, obbArea);
     const elongPx = maxD / Math.max(0.5, minD);
     // Reject hollow/sprawling road/rail/path networks, thin strips, and mega-boxes (real large buildings come from Overture).
-    if (fillRatio < 0.50 || minD < 4.5 || elongPx > 5.0 || obbArea > 4000 || maxD > 85) continue;
+    if (fillRatio < 0.50 || minD < 6.0 || elongPx > 5.0 || obbArea > 4000 || maxD > 85) {
+      // Scrub small non-road roof clutter (e.g. temporary event tents/stands on plazas) to earth.
+      if (n < 140 && minD < 6.0) {
+        for (let j = 0; j < n; j++) { const o = comp[j] * 3; groundRaw[o] = EARTH[0]; groundRaw[o + 1] = EARTH[1]; groundRaw[o + 2] = EARTH[2]; }
+        scrubbed += n;
+      }
+      continue;
+    }
     // Never hallucinate an infill box over green parkland or water.
     let obbTot = 0, obbNonBuilt = 0;
     const step = Math.max(1, Math.min(2, Math.floor(minD / 3)));
@@ -630,6 +717,13 @@ if (!proxyPath) {
 const pmProxy = new PMTiles(new FdSource(proxyPath));
 const hdr = await pmProxy.getHeader();
 console.log(`[${CITY}] proxyinput z${hdr.minZoom}-${hdr.maxZoom} tileType ${hdr.tileType} tiles ${hdr.numAddressedTiles}`);
+
+let satPath = args.satellite ? path.resolve(args.satellite) : null;
+if (!satPath && s3) {
+  satPath = await tryDownloadR2(s3, `data/${CITY}-2d/${CITY}-satellite.pmtiles`, path.join(WORK_DIR, `${CITY}-satellite.pmtiles`));
+}
+const pmSat = satPath && fs.existsSync(satPath) ? new PMTiles(new FdSource(satPath)) : null;
+if (pmSat) console.log(`[${CITY}] satellite guidance enabled: ${satPath}`);
 
 // enumerate z14 cells (all 4 z15 children present)
 async function listZ14Cells(pm, h) {
@@ -930,7 +1024,16 @@ async function renderCell(x14, y14) {
   const warped = TOPDOWN
     ? await sharp(groundBlockRaw, { raw: { width: gsize, height: gsize, channels: 3 } }).extract({ left: 1024, top: 1024, width: 1024, height: 1024 }).raw().toBuffer()
     : warpGround(groundBlockRaw, gsize, gsize, a, b, c, d, 1536, 1536, 1024);
-  const groundFinal = LOOKV2 ? enhanceGroundV2(warped, x14, y14) : warped;
+  let satRaw = null;
+  if (LOOKV2 && TOPDOWN && pmSat) {
+    try {
+      const sr = await pmSat.getZxy(14, x14, y14);
+      if (sr && sr.data && sr.data.byteLength) {
+        satRaw = await sharp(Buffer.from(sr.data)).removeAlpha().resize(1024, 1024, { kernel: "cubic" }).raw().toBuffer();
+      }
+    } catch {}
+  }
+  const groundFinal = LOOKV2 ? enhanceGroundV2(warped, x14, y14, satRaw) : warped;
   if (WB_PROFILE) profAdd("cell.warpGround", tnow() - tWarp0);
   const tSvg0 = tnow();
   const parts = [];
@@ -1029,7 +1132,12 @@ async function renderCell(x14, y14) {
       if (rimD) parts.push("<path d=\"" + rimD + "\" fill=\"none\" stroke=\"rgb(244,234,208)\" stroke-opacity=\"0.42\" stroke-width=\"0.9\" stroke-linejoin=\"round\"/>");
       if (baseD) parts.push("<path d=\"" + baseD + "\" fill=\"none\" stroke=\"" + inkCol + "\" stroke-opacity=\"0.35\" stroke-width=\"0.9\" stroke-linejoin=\"round\"/>");
       // 4) roof: warm tone, parapet stroke, thin warm ink outline
-      const roofBase = roofV2Color(feat.tone || "#d65c3a", rnd);
+      const rcx = feat.cx + rdx, rcy = feat.cy + rdy;
+      let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+      for (const ring of feat.rings) for (const pa of ring) { const x = pa.x + rdx, y = pa.y + rdy; if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
+      const rw = Math.max(0, bx1 - bx0), rh = Math.max(0, by1 - by0);
+      const areaPx = rw * rh;
+      const roofBase = roofV2Color(feat.tone || "#d65c3a", rnd, areaPx >= 2500);
       const rstr = roofStr(roofBase);
       const roofDark = roofStr(roofBase.map((v) => v * 0.66));
       const roofLight = roofStr(roofBase.map((v) => v * 1.12 + 10));
@@ -1041,17 +1149,30 @@ async function renderCell(x14, y14) {
       parts.push("<path d=\"" + dd + "\" fill=\"" + rstr + "\" fill-rule=\"evenodd\" stroke=\"" + roofDark + "\" stroke-width=\"1.3\" stroke-linejoin=\"round\"/>");
       parts.push("<path d=\"" + dd + "\" fill=\"none\" fill-rule=\"evenodd\" stroke=\"" + inkCol + "\" stroke-opacity=\"0.42\" stroke-width=\"0.6\" stroke-linejoin=\"round\"/>");
       // 5) roof details
-      const rcx = feat.cx + rdx, rcy = feat.cy + rdy;
-      let bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
-      for (const ring of feat.rings) for (const pa of ring) { const x = pa.x + rdx, y = pa.y + rdy; if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
-      const rw = Math.max(0, bx1 - bx0), rh = Math.max(0, by1 - by0);
-      const areaPx = rw * rh;
       if (areaPx >= 80) {
         if (feat.h < 45 && Math.max(rw, rh) >= 10) {
           const horiz = rw >= rh;
           const hl = (horiz ? rw : rh) * 0.30;
           const sx0 = rcx - (horiz ? hl : 0), sy0 = rcy - (horiz ? 0 : hl), sx1 = rcx + (horiz ? hl : 0), sy1 = rcy + (horiz ? 0 : hl);
           parts.push("<path d=\"M" + fmt(sx0) + "," + fmt(sy0) + "L" + fmt(sx1) + "," + fmt(sy1) + "\" stroke=\"" + roofDark + "\" stroke-opacity=\"0.45\" stroke-width=\"1.1\"/>");
+        }
+        // Scaled skylight/roof-bay strips for large footprints (train sheds, ministries, halls)
+        if (areaPx >= 2500) {
+          const horiz = rw >= rh;
+          const nBays = Math.min(5, Math.max(2, Math.floor(Math.min(rw, rh) / 28)));
+          for (let b = 1; b <= nBays; b++) {
+            const frac = b / (nBays + 1);
+            const ux = horiz ? rcx : bx0 + rw * frac;
+            const uy = horiz ? by0 + rh * frac : rcy;
+            if (!pointInRings(feat.rings, ux - rdx, uy - rdy)) continue;
+            const span = (horiz ? rw : rh) * 0.52;
+            const bw = horiz ? span : Math.max(3.5, Math.min(8, rw * 0.08));
+            const bh = horiz ? Math.max(3.5, Math.min(8, rh * 0.08)) : span;
+            if (pointInRings(feat.rings, ux - bw * 0.45 - rdx, uy - bh * 0.45 - rdy) &&
+                pointInRings(feat.rings, ux + bw * 0.45 - rdx, uy + bh * 0.45 - rdy)) {
+              parts.push("<rect x=\"" + fmt(ux - bw / 2) + "\" y=\"" + fmt(uy - bh / 2) + "\" width=\"" + fmt(bw) + "\" height=\"" + fmt(bh) + "\" fill=\"" + roofLight + "\" fill-opacity=\"0.42\" stroke=\"" + roofDark + "\" stroke-opacity=\"0.45\" stroke-width=\"0.7\"/>");
+            }
+          }
         }
         const nUnits = areaPx > 700 ? 3 : areaPx > 260 ? 2 : 1;
         for (let u = 0; u < nUnits; u++) {

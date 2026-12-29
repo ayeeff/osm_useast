@@ -1,0 +1,168 @@
+name: Audit Whitebox-Topdown EdgeCorr & EdgeSSIM
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Optional comma-separated city slugs (empty = all cities in this repo with whitebox-topdown + satellite in R2)"
+        required: false
+        default: ""
+        type: string
+      tag:
+        description: "Audit tag (e.g. before, after)"
+        required: false
+        default: "before"
+        type: string
+      baseline_tag:
+        description: "Optional baseline tag in R2 to diff against (e.g. before)"
+        required: false
+        default: ""
+        type: string
+      concurrency:
+        description: "Parallel z14 tile workers per city"
+        required: false
+        default: "16"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      cities_json: ${{ steps.make_plan.outputs.cities_json }}
+      has_cities: ${{ steps.make_plan.outputs.has_cities }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install plan deps
+        run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3
+      - name: Discover cities with whitebox-topdown + satellite PMTiles in R2
+        id: make_plan
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
+            const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
+            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
+            const selected = filter.length ? all.filter(c => filter.includes(c.city)) : all;
+            const s3 = new S3Client({
+              region: "auto",
+              endpoint: "https://" + process.env.CF_ACCOUNT_ID + ".r2.cloudflarestorage.com",
+              forcePathStyle: true,
+              credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY },
+            });
+            const exists = async (key) => {
+              try { const r = await s3.send(new HeadObjectCommand({ Bucket: "globe", Key: key })); return Number(r.ContentLength || 0) > 1000; }
+              catch { return false; }
+            };
+            const cities = [];
+            for (const c of selected) {
+              const [hasWb, hasSat] = await Promise.all([
+                exists(`data/${c.city}-2d/${c.city}-whitebox-topdown.pmtiles`),
+                exists(`data/${c.city}-2d/${c.city}-satellite.pmtiles`),
+              ]);
+              if (hasWb && hasSat) cities.push(c.city);
+            }
+            console.log(`Planned ${cities.length}/${selected.length} cities:`, cities.join(", "));
+            const out = process.env.GITHUB_OUTPUT;
+            fs.appendFileSync(out, `cities_json=${JSON.stringify(cities)}\n`);
+            fs.appendFileSync(out, `has_cities=${cities.length > 0}\n`);
+          '
+
+  audit:
+    needs: plan
+    if: needs.plan.outputs.has_cities == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        city: ${{ fromJson(needs.plan.outputs.cities_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install audit deps
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3
+      - name: Audit 100% of z15 tiles (${{ matrix.city }})
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          node scripts/audit_whitebox_edgecorr.mjs \
+            --city "${{ matrix.city }}" \
+            --tag "${{ inputs.tag }}" \
+            --baseline-tag "${{ inputs.baseline_tag }}" \
+            --concurrency "${{ inputs.concurrency }}" \
+            --work-dir "work/audit" \
+            --upload
+      - name: Upload city audit JSON
+        uses: actions/upload-artifact@v4
+        with:
+          name: audit-${{ inputs.tag }}-${{ matrix.city }}
+          path: work/audit/${{ matrix.city }}-whitebox-topdown.json
+          retention-days: 14
+
+  summarize:
+    needs: [plan, audit]
+    if: always() && needs.plan.outputs.has_cities == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download all city JSONs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: audit-${{ inputs.tag }}-*
+          path: work/summary
+          merge-multiple: true
+      - name: Install deps
+        run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3
+      - name: Build ranked summary & upload to R2
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+            const dir = "work/summary";
+            const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith(".json")) : [];
+            const rows = files.map(f => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
+            rows.sort((a, b) => (a.edgeCorr?.mean ?? 1) - (b.edgeCorr?.mean ?? 1));
+            const md = [
+              `## Whitebox-Topdown 100% z15 Audit — ${process.env.REPO_NAME} (tag: \`${"${{ inputs.tag }}"}\`)`,
+              "",
+              "| City | z15 Tiles | Mean edgeCorr | Urban edgeCorr | Mean edgeSSIM | Black-Hole Tiles | Giant-Slab Tiles |",
+              "|---|---:|---:|---:|---:|---:|---:|",
+              ...rows.map(r => `| ${r.city} | ${r.comparedZ15Tiles}/${r.totalZ15Tiles} | ${r.edgeCorr.mean} | ${r.urban.edgeCorr.mean} | ${r.edgeSSIM.mean} | ${r.defects.blackHoleTiles} (${r.defects.blackHoleTilePct}%) | ${r.defects.giantSlabTiles} (${r.defects.giantSlabTilePct}%) |`),
+            ].join("\n");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + "\n");
+            const s3 = new S3Client({
+              region: "auto",
+              endpoint: "https://" + process.env.CF_ACCOUNT_ID + ".r2.cloudflarestorage.com",
+              forcePathStyle: true,
+              credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY },
+            });
+            const key = `qa/whitebox-audit/${"${{ inputs.tag }}"}/_summary-${process.env.REPO_NAME}.json`;
+            await s3.send(new PutObjectCommand({ Bucket: "globe", Key: key, Body: JSON.stringify(rows, null, 2), ContentType: "application/json" }));
+            console.log(`Uploaded summary for ${rows.length} cities -> s3://globe/${key}`);
+          '

@@ -121,19 +121,13 @@ jobs:
       - name: Build ${{ matrix.entry.style }} shard ${{ matrix.entry.part }}/${{ matrix.entry.parts }} for ${{ matrix.entry.city }}
         run: |
           STYLE="${{ matrix.entry.style }}"
-          if [ "$STYLE" = "isometric" ]; then
-            node --dns-result-order=ipv4first scripts/isometric/build-isometric-pmtiles.mjs \
-              --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}" --concurrency "${{ inputs.concurrency }}"
-          elif [ "$STYLE" = "sinosphere" ]; then
-            node --dns-result-order=ipv4first scripts/sinosphere/build-sinosphere-pmtiles.mjs \
-              --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}" --concurrency "${{ inputs.concurrency }}"
-          else
-            node --dns-result-order=ipv4first scripts/artstyle/build-artstyle-pmtiles.mjs \
-              --worker --style "$STYLE" --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}" --concurrency "${{ inputs.concurrency }}"
+          if [ "$STYLE" = "isometric" ]; then SCRIPT="scripts/isometric/build-isometric-pmtiles.mjs"
+          elif [ "$STYLE" = "sinosphere" ]; then SCRIPT="scripts/sinosphere/build-sinosphere-pmtiles.mjs"
+          else SCRIPT="scripts/artstyle/build-${STYLE}-pmtiles.mjs"
           fi
+          node --dns-result-order=ipv4first "$SCRIPT" \
+            --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
+            --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}" --concurrency "${{ inputs.concurrency }}"
 
   assemble:
     needs: [plan, workers]
@@ -159,16 +153,10 @@ jobs:
       - name: Assemble, backup, and upload ${{ matrix.entry.city }}-${{ matrix.entry.style }}.pmtiles
         run: |
           STYLE="${{ matrix.entry.style }}"
-          if [ "$STYLE" = "isometric" ]; then
-            node --dns-result-order=ipv4first scripts/isometric/build-isometric-pmtiles.mjs \
-              --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}"
-          elif [ "$STYLE" = "sinosphere" ]; then
-            node --dns-result-order=ipv4first scripts/sinosphere/build-sinosphere-pmtiles.mjs \
-              --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}"
-          else
-            node --dns-result-order=ipv4first scripts/artstyle/build-artstyle-pmtiles.mjs \
-              --assemble --style "$STYLE" --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
-              --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}"
+          if [ "$STYLE" = "isometric" ]; then SCRIPT="scripts/isometric/build-isometric-pmtiles.mjs"
+          elif [ "$STYLE" = "sinosphere" ]; then SCRIPT="scripts/sinosphere/build-sinosphere-pmtiles.mjs"
+          else SCRIPT="scripts/artstyle/build-${STYLE}-pmtiles.mjs"
           fi
+          node --dns-result-order=ipv4first "$SCRIPT" \
+            --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
+            --run-id "${{ github.run_id }}" --seed "${{ inputs.seed }}" --quality "${{ inputs.quality }}"

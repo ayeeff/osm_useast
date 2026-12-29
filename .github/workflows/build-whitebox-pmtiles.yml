@@ -305,8 +305,13 @@ jobs:
       - run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
       - name: Update ${{ matrix.entry.style }} dirty shard ${{ matrix.entry.part }}/${{ matrix.entry.parts }} for ${{ matrix.entry.city }}
         run: |
-          node --dns-result-order=ipv4first scripts/update-style-pmtiles.mjs \
-            --worker --slug "${{ matrix.entry.city }}" --style "${{ matrix.entry.style }}" \
+          STYLE="${{ matrix.entry.style }}"
+          if [ "$STYLE" = "isometric" ]; then SCRIPT="scripts/isometric/update-isometric-pmtiles.mjs"
+          elif [ "$STYLE" = "sinosphere" ]; then SCRIPT="scripts/sinosphere/update-sinosphere-pmtiles.mjs"
+          else SCRIPT="scripts/artstyle/update-${STYLE}-pmtiles.mjs"
+          fi
+          node --dns-result-order=ipv4first "$SCRIPT" \
+            --worker --slug "${{ matrix.entry.city }}" \
             --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
             --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
 
@@ -333,6 +338,11 @@ jobs:
       - run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
       - name: Splice, backup, and upload ${{ matrix.entry.city }}-${{ matrix.entry.style }}.pmtiles
         run: |
-          node --dns-result-order=ipv4first scripts/update-style-pmtiles.mjs \
-            --assemble --slug "${{ matrix.entry.city }}" --style "${{ matrix.entry.style }}" \
+          STYLE="${{ matrix.entry.style }}"
+          if [ "$STYLE" = "isometric" ]; then SCRIPT="scripts/isometric/update-isometric-pmtiles.mjs"
+          elif [ "$STYLE" = "sinosphere" ]; then SCRIPT="scripts/sinosphere/update-sinosphere-pmtiles.mjs"
+          else SCRIPT="scripts/artstyle/update-${STYLE}-pmtiles.mjs"
+          fi
+          node --dns-result-order=ipv4first "$SCRIPT" \
+            --assemble --slug "${{ matrix.entry.city }}" \
             --parts ${{ matrix.entry.parts }} --run-id "${{ github.run_id }}"

@@ -26,11 +26,11 @@ on:
       view:
         description: "Render view: oblique (axonometric iso3d) or topdown (2.5D extruded walls + cast shadows)"
         required: false
-        default: "oblique"
+        default: "topdown"
         type: choice
         options:
-          - oblique
           - topdown
+          - oblique
       sun_el:
         description: "Topdown only: sun elevation in degrees (lower = longer shadows)"
         required: false
@@ -54,6 +54,26 @@ on:
         options:
           - v2
           - v1
+      rebuild_styles:
+        description: "Topdown only: automatically rebuild all 5 linked style PMTiles (isometric, sinosphere, rainforest, magical, cyberpunk)"
+        required: false
+        default: true
+        type: boolean
+      styles_only:
+        description: "Skip whitebox-topdown build and only rebuild the 5 linked style PMTiles for the selected cities"
+        required: false
+        default: false
+        type: boolean
+      style_seed:
+        description: "Deterministic exterior palette seed for linked style PMTiles"
+        required: false
+        default: "11"
+        type: string
+      style_quality:
+        description: "WebP quality (1-100) for linked style PMTiles"
+        required: false
+        default: "84"
+        type: string
 
 permissions:
   contents: read
@@ -67,6 +87,8 @@ jobs:
       has_cities: ${{ steps.make_plan.outputs.has_cities }}
       merges_json: ${{ steps.make_plan.outputs.merges_json }}
       has_merges: ${{ steps.make_plan.outputs.has_merges }}
+      rebuilt_cities_json: ${{ steps.make_plan.outputs.rebuilt_cities_json }}
+      has_rebuilt_cities: ${{ steps.make_plan.outputs.has_rebuilt_cities }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -88,46 +110,61 @@ jobs:
             const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
             const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
             const force = "${{ inputs.force }}" === "true";
+            const stylesOnly = "${{ inputs.styles_only }}" === "true";
             const variant = "${{ inputs.view }}" === "topdown" ? "whitebox-topdown" : "whitebox";
             const outExt = variant + ".pmtiles";
             const selected = filter.length ? all.filter(c => filter.includes(c.city)) : all;
-            let out = selected;
-            if (!force) {
-              const s3 = new S3Client({
-                region: "auto",
-                endpoint: "https://" + process.env.CF_ACCOUNT_ID + ".r2.cloudflarestorage.com",
-                forcePathStyle: true,
-                credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY },
-              });
-              const bucket = process.env.R2_BUCKET || "globe";
-              const results = [];
-              let cursor = 0;
-              async function worker() {
-                while (cursor < selected.length) {
-                  const c = selected[cursor++];
-                  let exists = false;
-                  try {
-                    const h = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: "data/" + c.city + "-2d/" + c.city + "-" + outExt }));
-                    exists = Number(h.ContentLength || 0) > 1000;
-                  } catch {}
-                  results.push({ c, exists });
-                }
-              }
-              await Promise.all(Array.from({ length: 8 }, () => worker()));
-              out = results.filter(r => !r.exists).map(r => r.c);
+            const s3 = new S3Client({
+              region: "auto",
+              endpoint: "https://" + process.env.CF_ACCOUNT_ID + ".r2.cloudflarestorage.com",
+              forcePathStyle: true,
+              credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY },
+            });
+            const bucket = process.env.R2_BUCKET || "globe";
+            async function existsInR2(key) {
+              try {
+                const h = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+                return Number(h.ContentLength || 0) > 1000;
+              } catch { return false; }
             }
             const build = [];
             const merges = [];
-            for (const c of out) {
-              const shards = Math.max(1, Math.ceil((Number(c.z14) || 0) / SHARD_SIZE));
-              for (let i = 0; i < shards; i++) build.push({ city: c.city, shard: i, shards });
-              if (shards > 1) merges.push({ city: c.city, shards });
+            let rebuiltCities = [];
+            if (stylesOnly) {
+              for (const c of selected) {
+                if (await existsInR2("data/" + c.city + "-2d/" + c.city + "-whitebox-topdown.pmtiles")) {
+                  rebuiltCities.push(c.city);
+                }
+              }
+            } else {
+              let out = selected;
+              if (!force) {
+                const results = [];
+                let cursor = 0;
+                async function worker() {
+                  while (cursor < selected.length) {
+                    const c = selected[cursor++];
+                    const exists = await existsInR2("data/" + c.city + "-2d/" + c.city + "-" + outExt);
+                    results.push({ c, exists });
+                  }
+                }
+                await Promise.all(Array.from({ length: 8 }, () => worker()));
+                out = results.filter(r => !r.exists).map(r => r.c);
+              }
+              for (const c of out) {
+                const shards = Math.max(1, Math.ceil((Number(c.z14) || 0) / SHARD_SIZE));
+                for (let i = 0; i < shards; i++) build.push({ city: c.city, shard: i, shards });
+                if (shards > 1) merges.push({ city: c.city, shards });
+                rebuiltCities.push(c.city);
+              }
             }
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "cities_json=" + JSON.stringify(build) + "\n");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_cities=" + (build.length > 0 ? "true" : "false") + "\n");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "merges_json=" + JSON.stringify(merges) + "\n");
             fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_merges=" + (merges.length > 0 && build.length > 0 ? "true" : "false") + "\n");
-            console.log("Planned", out.length, "cities,", build.length, "build jobs,", merges.length, "merge jobs:", out.map(c => c.city).join(", "));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "rebuilt_cities_json=" + JSON.stringify(rebuiltCities) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_rebuilt_cities=" + (rebuiltCities.length > 0 ? "true" : "false") + "\n");
+            console.log("Planned", rebuiltCities.length, "cities,", build.length, "build jobs,", merges.length, "merge jobs:", rebuiltCities.join(", "));
           '
 
   build:
@@ -185,3 +222,116 @@ jobs:
           FORCE_ARG=""
           if [ "${{ inputs.force }}" = "true" ]; then FORCE_ARG="--force"; fi
           node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant ${{ inputs.view }} --upload ${FORCE_ARG}
+
+  plan_styles:
+    needs: [plan, build, merge]
+    if: ${{ always() && inputs.view == 'topdown' && inputs.rebuild_styles && needs.plan.outputs.has_rebuilt_cities == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.merge.result == 'success' || needs.merge.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      workers_json: ${{ steps.plan.outputs.workers_json }}
+      assembles_json: ${{ steps.plan.outputs.assembles_json }}
+      has_styles: ${{ steps.plan.outputs.has_styles }}
+    steps:
+      - name: Plan linked style PMTiles matrix (isometric, sinosphere, rainforest, magical, cyberpunk)
+        id: plan
+        env:
+          REBUILT_CITIES: ${{ needs.plan.outputs.rebuilt_cities_json }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const STYLES = ["isometric", "sinosphere", "rainforest", "magical", "cyberpunk"];
+            const cities = JSON.parse(process.env.REBUILT_CITIES || "[]");
+            // Keep total worker matrix <= 200 (GitHub Actions limit is 256)
+            const parts = Math.max(1, Math.min(8, Math.floor(200 / Math.max(1, cities.length * STYLES.length))));
+            const workers = [];
+            const assembles = [];
+            for (const city of cities) {
+              for (const style of STYLES) {
+                for (let part = 0; part < parts; part++) {
+                  workers.push({ city, style, part, parts });
+                }
+                assembles.push({ city, style, parts });
+              }
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "workers_json=" + JSON.stringify(workers) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "assembles_json=" + JSON.stringify(assembles) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_styles=" + (workers.length > 0 ? "true" : "false") + "\n");
+            console.log(`Planned ${assembles.length} linked style builds (${parts} shards each, ${workers.length} worker jobs) for: ${cities.join(", ")}`);
+          '
+
+  style_workers:
+    needs: plan_styles
+    if: ${{ needs.plan_styles.outputs.has_styles == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        entry: ${{ fromJson(needs.plan_styles.outputs.workers_json) }}
+    env:
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: globe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Render ${{ matrix.entry.style }} shard ${{ matrix.entry.part }}/${{ matrix.entry.parts }} for ${{ matrix.entry.city }}
+        run: |
+          STYLE="${{ matrix.entry.style }}"
+          if [ "$STYLE" = "isometric" ]; then
+            node --dns-result-order=ipv4first scripts/exterior48/build-exterior48-pmtiles.mjs \
+              --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
+              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          elif [ "$STYLE" = "sinosphere" ]; then
+            node --dns-result-order=ipv4first scripts/sinosphere/build-sinosphere-pmtiles.mjs \
+              --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
+              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          else
+            node --dns-result-order=ipv4first scripts/artstyle/build-artstyle-pmtiles.mjs \
+              --worker --style "$STYLE" --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
+              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          fi
+
+  style_assemble:
+    needs: [plan_styles, style_workers]
+    if: ${{ needs.plan_styles.outputs.has_styles == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        entry: ${{ fromJson(needs.plan_styles.outputs.assembles_json) }}
+    env:
+      CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET: globe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Assemble, backup, and upload ${{ matrix.entry.city }}-${{ matrix.entry.style }}.pmtiles
+        run: |
+          STYLE="${{ matrix.entry.style }}"
+          if [ "$STYLE" = "isometric" ]; then
+            node --dns-result-order=ipv4first scripts/exterior48/build-exterior48-pmtiles.mjs \
+              --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
+              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          elif [ "$STYLE" = "sinosphere" ]; then
+            node --dns-result-order=ipv4first scripts/sinosphere/build-sinosphere-pmtiles.mjs \
+              --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
+              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          else
+            node --dns-result-order=ipv4first scripts/artstyle/build-artstyle-pmtiles.mjs \
+              --assemble --style "$STYLE" --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
+              --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          fi

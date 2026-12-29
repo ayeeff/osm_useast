@@ -23,6 +23,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import https from "node:https";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import { PMTiles, tileIdToZxy } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";
@@ -39,6 +41,8 @@ const profAdd = (k, ms) => { PROF[k] = (PROF[k] || 0) + ms; };
 const tnow = () => Number(process.hrtime.bigint() / 1000000n);
 
 const BUCKET = process.env.R2_BUCKET || "globe";
+const LINKED_STYLES = ["isometric", "sinosphere", "rainforest", "magical", "cyberpunk"];
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const OVERTURE_RELEASE = process.env.OVERTURE_RELEASE || "2026-12-16.0";
 const OVERTURE_BUILDINGS_URL = process.env.OVERTURE_BUILDINGS_PMTILES ||
   `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${OVERTURE_RELEASE}/buildings.pmtiles`;
@@ -51,6 +55,7 @@ function parseArgs(argv) {
     overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
     view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
     wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22, look: "v2",
+    rebuildStyles: false, styleParts: 4, styleSeed: 11, styleQuality: 84,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -78,6 +83,10 @@ function parseArgs(argv) {
     else if (a === "--wall-shift") out.wallShift = Math.max(0, Number(argv[++i]));
     else if (a === "--look") out.look = String(argv[++i]).toLowerCase();
     else if (a === "--no-infills") out.noInfills = true;
+    else if (a === "--rebuild-styles") out.rebuildStyles = true;
+    else if (a === "--style-parts") out.styleParts = Math.max(1, Number(argv[++i]) || 4);
+    else if (a === "--style-seed") out.styleSeed = Number(argv[++i]) || 11;
+    else if (a === "--style-quality") out.styleQuality = Math.max(40, Math.min(100, Number(argv[++i]) || 84));
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (out.parts > 1 && !(out.partIndex >= 0 && out.partIndex < out.parts)) throw new Error("--parts N requires --part-index 0..N-1");
@@ -1266,6 +1275,22 @@ console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} M
 
 if (args.upload) {
   await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles");
+  if (TOPDOWN && SHARDS === 1 && args.rebuildStyles) {
+    const runId = `wb-${Date.now()}`;
+    for (const style of LINKED_STYLES) {
+      const script = style === "isometric"
+        ? path.join(SCRIPT_DIR, "exterior48", "build-exterior48-pmtiles.mjs")
+        : style === "sinosphere"
+        ? path.join(SCRIPT_DIR, "sinosphere", "build-sinosphere-pmtiles.mjs")
+        : path.join(SCRIPT_DIR, "artstyle", "build-artstyle-pmtiles.mjs");
+      const styleArgs = (style === "isometric" || style === "sinosphere") ? [] : ["--style", style];
+      console.log(`[${CITY}] rebuilding linked style "${style}" (${args.styleParts} parts)...`);
+      for (let p = 0; p < args.styleParts; p++) {
+        execFileSync(process.execPath, [script, "--worker", ...styleArgs, "--slug", CITY, "--part", String(p), "--parts", String(args.styleParts), "--run-id", runId, "--seed", String(args.styleSeed), "--quality", String(args.styleQuality)], { stdio: "inherit" });
+      }
+      execFileSync(process.execPath, [script, "--assemble", ...styleArgs, "--slug", CITY, "--parts", String(args.styleParts), "--run-id", runId, "--seed", String(args.styleSeed), "--quality", String(args.styleQuality)], { stdio: "inherit" });
+    }
+  }
 }
 if (WB_PROFILE) { console.log("PROFILE (ms sum across " + doneN + " cells):", Object.entries(PROF).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + "=" + (v / 1000).toFixed(1) + "s").join(" ")); }
 console.log(`DONE ${CITY}${PART_TAG}: ${doneN} z14 cells in ${((Date.now() - t0) / 1000).toFixed(0)}s`);

@@ -31,7 +31,7 @@ function parseArgs(argv) {
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (!(out.parts >= 2)) throw new Error("--parts N (N >= 2) required");
-  if (!["oblique", "topdown", "exterior48"].includes(out.variant)) throw new Error("--variant must be 'oblique', 'topdown' or 'exterior48'");
+  if (!["oblique", "topdown", "exterior48", "isometric"].includes(out.variant)) throw new Error("--variant must be 'oblique', 'topdown', 'isometric' or 'exterior48'");
   return out;
 }
 
@@ -129,9 +129,9 @@ const CITY = args.city;
 const N = args.parts;
 const WORK_DIR = path.resolve(args.workDir);
 const TOPDOWN = args.variant === "topdown";
-const EXTERIOR = args.variant === "exterior48";
-const VARIANT = EXTERIOR ? "whitebox-topdown-exterior48" : (TOPDOWN ? "whitebox-topdown" : "whitebox");
-const PART_DIR = EXTERIOR ? "whitebox-topdown-exterior48-parts" : (TOPDOWN ? "whitebox-topdown-parts" : "whitebox-parts");
+const EXTERIOR = args.variant === "exterior48" || args.variant === "isometric";
+const VARIANT = EXTERIOR ? "isometric" : (TOPDOWN ? "whitebox-topdown" : "whitebox");
+const PART_DIR = EXTERIOR ? "isometric-parts" : (TOPDOWN ? "whitebox-topdown-parts" : "whitebox-parts");
 const OUT_KEY = `data/${CITY}-2d/${CITY}-${VARIANT}.pmtiles`;
 const partKey = (i) => `data/${CITY}-2d/${PART_DIR}/${CITY}-part-${i}of${N}.pmtiles`;
 

@@ -37,9 +37,9 @@ const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_RELEASE = process.env.OVERTURE_RELEASE || "2026-12-16.0";
 const OVERTURE_BUILDINGS_URL = process.env.OVERTURE_BUILDINGS_PMTILES ||
   "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/" + OVERTURE_RELEASE + "/buildings.pmtiles";
-const VARIANT = "whitebox-topdown-exterior48";
+const VARIANT = "isometric";
 const SRC_VARIANT = "whitebox-topdown";
-const PART_DIR = "whitebox-topdown-exterior48-parts";
+const PART_DIR = "isometric-parts";
 
 function parseArgs(argv) {
   const a = {

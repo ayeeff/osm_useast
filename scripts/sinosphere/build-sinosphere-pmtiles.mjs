@@ -1,0 +1,670 @@
+#!/usr/bin/env node
+// scripts/sinosphere/build-sinosphere-pmtiles.mjs
+// Converts R2 globe `data/<slug>-2d/<slug>-whitebox-topdown.pmtiles` into
+// `data/<slug>-2d/<slug>-sinosphere.pmtiles` using the Sinosphere pagoda-roof exterior skin,
+// Overture building + building_part merging, exposed grey slab pagoda roofing, and CBD-only
+// Chinatown Paifang entrance gates.
+//
+// Modes:
+//   --worker --slug newyork --part 0 --parts 16 --run-id <id>
+//   --assemble --slug newyork --parts 16 --run-id <id>
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import https from "node:https";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { pipeline } from "node:stream/promises";
+import sharp from "sharp";
+import { PMTiles, zxyToTileId, tileIdToZxy } from "pmtiles";
+import { VectorTile } from "@mapbox/vector-tile";
+import Pbf from "pbf";
+import polygonClipping from "polygon-clipping";
+import { S3Client, GetObjectCommand, HeadObjectCommand, CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { Upload } from "@aws-sdk/lib-storage";
+import { makeSinosphereExteriorSvg, detectExposedSlabs, makePagodaRoofOnlySvg } from "./sinosphere-exterior-svg.mjs";
+import { selectCbdGateSites, makePaifangGateSvg } from "./sinosphere-paifang-svg.mjs";
+import { selectCbdSkybridges, buildRoofMask, makeChongqingCrystalBridgeSvg } from "../artstyle/cbd-skybridges-svg.mjs";
+
+const BUCKET = process.env.R2_BUCKET || "globe";
+const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
+const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/transportation.pmtiles";
+
+function parseArgs(argv) {
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, limitCells: 0 };
+  for (let i = 0; i < argv.length; i++) {
+    const k = argv[i], v = argv[i + 1];
+    if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
+    else if (k === "--part") { a.part = Number(v); i++; }
+    else if (k === "--parts") { a.parts = Number(v); i++; }
+    else if (k === "--run-id") { a.runId = v; i++; }
+    else if (k === "--seed") { a.seed = Number(v); i++; }
+    else if (k === "--quality") { a.quality = Number(v); i++; }
+    else if (k === "--chunk") { a.chunk = Number(v); i++; }
+    else if (k === "--limit-cells") { a.limitCells = Number(v); i++; }
+    else if (k === "--worker") a.worker = true;
+    else if (k === "--assemble") a.assemble = true;
+  }
+  return a;
+}
+
+function makeS3() {
+  const accountId = process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID;
+  const accessKeyId = process.env.R2_ACCESS_KEY_ID || process.env.R2_DATALAKE_ACCESS_KEY_ID;
+  const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY || process.env.R2_DATALAKE_SECRET_ACCESS_KEY;
+  if (!accountId || !accessKeyId || !secretAccessKey) throw new Error("Missing CF_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY");
+  return new S3Client({
+    region: "auto",
+    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId, secretAccessKey },
+  });
+}
+
+async function downloadR2(s3, key, destPath) {
+  const res = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+  await pipeline(res.Body, fs.createWriteStream(destPath));
+  return fs.statSync(destPath).size;
+}
+
+async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream") {
+  const up = new Upload({
+    client: s3,
+    params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType },
+    queueSize: 4,
+    partSize: 16 * 1024 * 1024,
+  });
+  await up.done();
+}
+
+async function headExists(s3, key) {
+  try { await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); return true; }
+  catch { return false; }
+}
+
+class FdSource {
+  constructor(p) { this.p = p; this.fd = fs.openSync(p, "r"); }
+  getKey() { return this.p; }
+  async getBytes(o, l) { const b = Buffer.alloc(l); const n = fs.readSync(this.fd, b, 0, l, o); return { data: b.buffer.slice(b.byteOffset, b.byteOffset + n) }; }
+  close() { fs.closeSync(this.fd); }
+}
+
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 12 });
+class HttpsSource {
+  constructor(url) { this.url = url; }
+  getKey() { return this.url; }
+  getBytes(offset, length) {
+    return new Promise((resolve, reject) => {
+      const attempt = (n) => {
+        const req = https.get(this.url, { agent: httpsAgent, headers: { Range: `bytes=${offset}-${offset + length - 1}` }, timeout: 30000 }, (res) => {
+          if (res.statusCode >= 500 || res.statusCode === 429) { res.resume(); if (n < 6) return setTimeout(() => attempt(n + 1), 700 * (n + 1)); return reject(new Error("http " + res.statusCode)); }
+          const chunks = [];
+          res.on("data", (d) => chunks.push(d));
+          res.on("end", () => { const b = Buffer.concat(chunks); resolve({ data: b.buffer.slice(b.byteOffset, b.byteOffset + b.length) }); });
+          res.on("error", (err) => (n < 6 ? setTimeout(() => attempt(n + 1), 700 * (n + 1)) : reject(err)));
+        });
+        req.on("timeout", () => req.destroy(new Error("timeout")));
+        req.on("error", (err) => (n < 6 ? setTimeout(() => attempt(n + 1), 700 * (n + 1)) : reject(err)));
+      };
+      attempt(0);
+    });
+  }
+}
+
+// ---- PMTiles v3 directory reader (enumerates all z15 tiles dynamically from any source archive) ----
+function readVarint(buf, st) {
+  let res = 0, shift = 0;
+  while (true) {
+    const b = buf[st.pos++];
+    res += (b & 0x7f) * (2 ** shift);
+    if ((b & 0x80) === 0) return res;
+    shift += 7;
+  }
+}
+function parseDir(gzBuf) {
+  const buf = gunzipSync(gzBuf);
+  const st = { pos: 0 };
+  const n = readVarint(buf, st);
+  const ids = new Array(n), runs = new Array(n), lens = new Array(n), offs = new Array(n);
+  let last = 0;
+  for (let i = 0; i < n; i++) { last += readVarint(buf, st); ids[i] = last; }
+  for (let i = 0; i < n; i++) runs[i] = readVarint(buf, st);
+  for (let i = 0; i < n; i++) lens[i] = readVarint(buf, st);
+  for (let i = 0; i < n; i++) {
+    const v = readVarint(buf, st);
+    offs[i] = (i > 0 && v === 0) ? (offs[i - 1] + lens[i - 1]) : (v - 1);
+  }
+  return ids.map((tileId, i) => ({ tileId, runLength: runs[i], length: lens[i], offset: offs[i] }));
+}
+
+async function enumerateSourceTiles(filePath) {
+  const src = new FdSource(filePath);
+  const pm = new PMTiles(src);
+  const h = await pm.getHeader();
+  const rootBuf = Buffer.from((await src.getBytes(h.rootDirectoryOffset, h.rootDirectoryLength)).data);
+  const rootEntries = parseDir(rootBuf);
+  const z15 = [];
+  const otherTiles = [];
+  const collect = (entries) => {
+    for (const e of entries) {
+      if (e.runLength === 0) continue;
+      for (let r = 0; r < e.runLength; r++) {
+        const [z, x, y] = tileIdToZxy(e.tileId + r);
+        if (z === 15) z15.push([x, y]);
+        else otherTiles.push({ z, x, y, tileId: e.tileId + r, offset: h.tileDataOffset + e.offset, length: e.length });
+      }
+    }
+  };
+  for (const e of rootEntries) {
+    if (e.runLength === 0) {
+      const leafBuf = Buffer.from((await src.getBytes(h.leafDirectoryOffset + e.offset, e.length)).data);
+      collect(parseDir(leafBuf));
+    } else {
+      collect([e]);
+    }
+  }
+  const cellSet = new Set();
+  const cells = [];
+  for (const [x, y] of z15) {
+    const x14 = x >> 1, y14 = y >> 1, key = `${x14}_${y14}`;
+    if (!cellSet.has(key)) { cellSet.add(key); cells.push([x14, y14]); }
+  }
+  cells.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  src.close();
+  return { header: h, z15, cells, otherTiles };
+}
+
+// ---- Geometry & building merge helpers ----
+const footprintM = (z, lat) => (360 / 2 ** z) * 111320 * Math.cos((lat * Math.PI) / 180);
+const tileLat = (y, z) => { const n = Math.PI - (2 * Math.PI * y) / 2 ** z; return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))); };
+const hash2 = (x, y) => { let h = (Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263)) >>> 0; h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0; return ((h ^ (h >>> 16)) >>> 0) / 4294967295; };
+const pseudoHeight = (areaM2, elong, hv) => { let hh = 4.5 + 0.38 * Math.sqrt(areaM2); if (elong > 3) hh /= 1 + 0.22 * (elong - 3); return Math.max(5, Math.min(70, hh)) * (0.9 + hv * 0.22); };
+const hashStr = (s) => {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+  h ^= h >>> 15; h = Math.imul(h, 2246822519) >>> 0;
+  h ^= h >>> 13; h = Math.imul(h, 3266489917) >>> 0;
+  h ^= h >>> 16;
+  return (h >>> 0) || 1;
+};
+const ringArea = (r) => { let a = 0; for (let i = 0; i < r.length; i++) { const p = r[i], q = r[(i + 1) % r.length]; a += p.x * q.y - q.x * p.y; } return a / 2; };
+const simplifyCollinear = (pts) => {
+  if (pts.length < 4) return pts;
+  const out = [], n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const a = pts[(i + n - 1) % n], b = pts[i], c = pts[(i + 1) % n];
+    const ux = b.x - a.x, uy = b.y - a.y, vx = c.x - b.x, vy = c.y - b.y;
+    if (Math.abs(ux * vy - uy * vx) <= 1e-6 * Math.max(1, Math.hypot(ux, uy) * Math.hypot(vx, vy)) && (ux * vx + uy * vy) >= 0) continue;
+    out.push(b);
+  }
+  return out.length >= 3 ? out : pts;
+};
+const canonicalRing = (pts) => {
+  let best = 0;
+  for (let i = 1; i < pts.length; i++) {
+    if (pts[i].x < pts[best].x - 1e-9 || (Math.abs(pts[i].x - pts[best].x) <= 1e-9 && pts[i].y < pts[best].y - 1e-9)) best = i;
+  }
+  return pts.slice(best).concat(pts.slice(0, best));
+};
+
+function mergeBuildingPieces(pieces) {
+  const polys = [];
+  for (const rings of pieces) {
+    const outerSign = Math.sign(ringArea(rings[0])) || 1;
+    for (const r of rings) {
+      const a = ringArea(r);
+      if (Math.abs(a) < 1e-6) continue;
+      const pr = r.map(p => [p.x, p.y]);
+      if (Math.sign(a) === outerSign) polys.push([pr]);
+      else if (polys.length) polys[polys.length - 1].push(pr);
+    }
+  }
+  if (!polys.length) return null;
+  let merged;
+  try { merged = polygonClipping.union(polys[0], ...polys.slice(1)); } catch { return null; }
+  if (!merged || !merged.length) return null;
+  const outPolys = [];
+  for (const poly of merged) {
+    const pr = [];
+    for (const ring of poly) {
+      let pts = [];
+      for (let i = 0; i < ring.length; i++) {
+        const x = Math.round(ring[i][0] * 100) / 100, y = Math.round(ring[i][1] * 100) / 100;
+        const prev = pts[pts.length - 1];
+        if (prev && Math.abs(prev.x - x) < 1e-9 && Math.abs(prev.y - y) < 1e-9) continue;
+        pts.push({ x, y });
+      }
+      if (pts.length > 1) { const a = pts[0], b = pts[pts.length - 1]; if (Math.abs(a.x - b.x) < 1e-9 && Math.abs(a.y - b.y) < 1e-9) pts.pop(); }
+      pts = simplifyCollinear(pts);
+      if (pts.length < 3) continue;
+      const area = ringArea(pts);
+      if (Math.abs(area) < 1e-6) continue;
+      pr.push({ pts: canonicalRing(pts), area });
+    }
+    if (pr.length) outPolys.push(pr);
+  }
+  if (!outPolys.length) return null;
+  outPolys.sort((A, B) => { const a = A[0].pts[0], b = B[0].pts[0]; return a.x - b.x || a.y - b.y; });
+  const rings = [];
+  let outerArea = 0, bx0 = 1e9, bx1 = -1e9, by0 = 1e9, by1 = -1e9;
+  for (const poly of outPolys) {
+    for (let ri = 0; ri < poly.length; ri++) {
+      const pts = poly[ri].pts;
+      rings.push(pts);
+      if (ri === 0) outerArea += Math.abs(poly[ri].area);
+      for (const p of pts) { if (p.x < bx0) bx0 = p.x; if (p.x > bx1) bx1 = p.x; if (p.y < by0) by0 = p.y; if (p.y > by1) by1 = p.y; }
+    }
+  }
+  return { rings, outerArea, bbox: [bx0, by0, bx1, by1] };
+}
+
+class LruMap {
+  constructor(max) { this.max = max; this.m = new Map(); }
+  get(k) { if (!this.m.has(k)) return undefined; const v = this.m.get(k); this.m.delete(k); this.m.set(k, v); return v; }
+  set(k, v) { if (this.m.has(k)) this.m.delete(k); this.m.set(k, v); while (this.m.size > this.max) this.m.delete(this.m.keys().next().value); }
+}
+
+// ---- Worker mode: render 1/N shard of z14 cells and upload compact binary shard to R2 ----
+async function runWorker(A) {
+  const s3 = makeS3();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `sino-${A.slug}-p${A.part}-`));
+  const wbPath = path.join(tmpDir, "whitebox.pmtiles");
+  const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
+  console.log(`[part ${A.part}/${A.parts}] downloading r2:${BUCKET}/${srcKey}...`);
+  const sz = await downloadR2(s3, srcKey, wbPath);
+  console.log(`[part ${A.part}/${A.parts}] downloaded ${(sz / 1e6).toFixed(1)} MB`);
+
+  const { cells } = await enumerateSourceTiles(wbPath);
+  const myCells = [];
+  for (let i = 0; i < cells.length; i++) if (Math.floor(i / A.chunk) % A.parts === A.part) myCells.push(cells[i]);
+  if (A.limitCells > 0) myCells.length = Math.min(myCells.length, A.limitCells);
+  console.log(`[part ${A.part}/${A.parts}] total cells=${cells.length}, assigned=${myCells.length}`);
+
+  const wbSrc = new FdSource(wbPath);
+  const pmWB = new PMTiles(wbSrc);
+  const pmB = new PMTiles(new HttpsSource(OVERTURE_URL));
+  const pmT = new PMTiles(new HttpsSource(OVERTURE_TRANS_URL));
+  const ovCache = new LruMap(18);
+  const getLayer = async (cx, cy) => {
+    const key = `${cx}_${cy}`;
+    let v = ovCache.get(key);
+    if (v !== undefined) return v;
+    let layers = null;
+    try {
+      const bt = await pmB.getZxy(14, cx, cy);
+      if (bt) {
+        const vt = new VectorTile(new Pbf(Buffer.from(bt.data)));
+        layers = { building: vt.layers.building || null, building_part: vt.layers.building_part || null };
+      }
+    } catch (e) { console.log("  overture fetch error", cx, cy, e.message); }
+    ovCache.set(key, layers);
+    return layers;
+  };
+
+  const shardPath = path.join(tmpDir, `part-${A.part}.bin`);
+  const sfd = fs.openSync(shardPath, "w");
+  const hdr = Buffer.alloc(4); // tile count placeholder
+  fs.writeSync(sfd, hdr);
+  let tilesWritten = 0, totalGates = 0, totalSlabs = 0;
+  const tStart = Date.now();
+
+  const appendTile = (x, y, dataBuf) => {
+    const rec = Buffer.alloc(12);
+    rec.writeUInt32LE(x, 0); rec.writeUInt32LE(y, 4); rec.writeUInt32LE(dataBuf.length, 8);
+    fs.writeSync(sfd, rec);
+    fs.writeSync(sfd, dataBuf);
+    tilesWritten++;
+  };
+
+  const compositeSvg = async (base, paintedMask, svg, x0, y0, w, h, markPainted, clipMask = null) => {
+    const { data: rast, info } = await sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    if (info.width !== w || info.height !== h || info.channels !== 4) return false;
+    let any = false;
+    for (let yy = 0; yy < h; yy++) {
+      let ti = yy * w * 4, bi = ((y0 + yy) * 1024 + x0) * 3, mi = (y0 + yy) * 1024 + x0;
+      for (let xx = 0; xx < w; xx++, ti += 4, bi += 3, mi++) {
+        const a = rast[ti + 3];
+        if (a === 0) continue;
+        if (clipMask && clipMask[mi]) continue;
+        const al = a / 255, ia = 1 - al;
+        base[bi] = Math.round(base[bi] * ia + rast[ti] * al);
+        base[bi + 1] = Math.round(base[bi + 1] * ia + rast[ti + 1] * al);
+        base[bi + 2] = Math.round(base[bi + 2] * ia + rast[ti + 2] * al);
+        if (markPainted && a > 24) paintedMask[mi] = 1;
+        any = true;
+      }
+    }
+    return any;
+  };
+
+  for (let ci = 0; ci < myCells.length; ci++) {
+    const [x14, y14] = myCells[ci];
+    const t0 = Date.now();
+    const base = Buffer.alloc(1024 * 1024 * 3);
+    const srcTiles = [];
+    for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
+      const x = x14 * 2 + qx, y = y14 * 2 + qy;
+      const t = await pmWB.getZxy(15, x, y);
+      if (!t) continue;
+      const buf = Buffer.from(t.data);
+      srcTiles.push({ x, y, qx, qy, buf });
+      const { data } = await sharp(buf).removeAlpha().toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
+      for (let yy = 0; yy < 512; yy++) data.copy(base, ((qy * 512 + yy) * 1024 + qx * 512) * 3, yy * 512 * 3, (yy + 1) * 512 * 3);
+    }
+    if (srcTiles.length === 0) continue;
+
+    const lat = (tileLat(y14, 14) + tileLat(y14 + 1, 14)) / 2;
+    const MPP = footprintM(14, lat) / 1024;
+    const bldPieces = new Map(), partPieces = new Map();
+    for (let gy = -1; gy <= 1; gy++) for (let gx = -1; gx <= 1; gx++) {
+      const layers = await getLayer(x14 + gx, y14 + gy);
+      if (!layers) continue;
+      for (const [lname, targetMap] of [["building", bldPieces], ["building_part", partPieces]]) {
+        const layer = layers[lname];
+        if (!layer) continue;
+        const sc = 1024 / layer.extent;
+        for (let i = 0; i < layer.length; i++) {
+          const ft = layer.feature(i);
+          if (ft.type !== 3) continue;
+          const p = ft.properties || {};
+          if (p.is_underground === true || p.is_underground === "true") continue;
+          const geom = ft.loadGeometry();
+          if (!geom.length || geom[0].length < 3) continue;
+          const rings = geom.map(r => r.map(pt => ({ x: pt.x * sc + gx * 1024, y: pt.y * sc + gy * 1024 })));
+          const id = (typeof p.id === "string" && p.id) ? p.id : `${lname[0]}${x14 + gx}_${y14 + gy}_${i}`;
+          let g = targetMap.get(id);
+          if (!g) { g = { props: p, list: [] }; targetMap.set(id, g); }
+          g.list.push(rings);
+        }
+      }
+    }
+
+    const ringSig = (rings) => rings.map(r => r.map(p => `${Math.round(p.x * 1000)},${Math.round(p.y * 1000)}`).join(";")).join("|");
+    const feats = [];
+    const buildingHeightById = new Map();
+    const buildFeat = (bid, g) => {
+      const uniq = [], seen = new Set();
+      for (const rings of g.list) { const sg = ringSig(rings); if (seen.has(sg)) continue; seen.add(sg); uniq.push(rings); }
+      let rings, outerArea, bx0, bx1, by0, by1;
+      if (uniq.length === 1) {
+        rings = uniq[0];
+        const outerSign = Math.sign(ringArea(rings[0])) || 1;
+        outerArea = 0; bx0 = 1e9; bx1 = -1e9; by0 = 1e9; by1 = -1e9;
+        for (const r of rings) {
+          const a = ringArea(r);
+          if (Math.sign(a) === outerSign) outerArea += Math.abs(a);
+          for (const p of r) { if (p.x < bx0) bx0 = p.x; if (p.x > bx1) bx1 = p.x; if (p.y < by0) by0 = p.y; if (p.y > by1) by1 = p.y; }
+        }
+      } else {
+        const m = mergeBuildingPieces(uniq);
+        if (!m) return null;
+        rings = m.rings; outerArea = m.outerArea; [bx0, by0, bx1, by1] = m.bbox;
+      }
+      const outer = rings[0];
+      let sx = 0, sy = 0;
+      for (const pa of outer) { sx += pa.x; sy += pa.y; }
+      const cx = sx / outer.length, cy = sy / outer.length;
+      const areaM2 = outerArea * MPP * MPP;
+      const bw = bx1 - bx0, bh = by1 - by0;
+      const p = g.props || {};
+      let hgt = null;
+      if (p.height != null && Number.isFinite(Number(p.height)) && Number(p.height) > 0) hgt = Number(p.height);
+      else if (p.num_floors != null && Number.isFinite(Number(p.num_floors)) && Number(p.num_floors) > 0) hgt = Number(p.num_floors) * 3.2;
+      else { const elong = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh)); hgt = pseudoHeight(areaM2, elong, hash2(Math.round(cx * 8), Math.round(cy * 8))); }
+      hgt = Math.max(3, Math.min(450, hgt));
+      const hpx = Math.max(6, Math.min(64, hgt * 0.35));
+      const rdx = -0.16 * hpx, rdy = -hpx;
+      const ix0 = Math.min(bx0, bx0 + rdx), ix1 = Math.max(bx1, bx1 + rdx);
+      const iy0 = by0 + rdy - 36, iy1 = by1;
+      if (ix1 < -6 || ix0 > 1030 || iy1 < -2 || iy0 > 1026) return null;
+      const seed = hashStr(bid);
+      const x0 = Math.max(0, Math.floor(ix0 - 8)), y0 = Math.max(0, Math.floor(iy0 - 4));
+      const x1 = Math.min(1024, Math.ceil(ix1 + 8)), y1 = Math.min(1024, Math.ceil(iy1 + 4));
+      if (x1 - x0 < 2 || y1 - y0 < 2) return null;
+      return { rings, cx, cy, hgt, hpx, rdx, rdy, seed, box: [x0, y0, x1, y1], parentId: p.building_id || null };
+    };
+    for (const [bid, g] of bldPieces) { const rec = buildFeat(bid, g); if (rec) { buildingHeightById.set(bid, rec.hgt); feats.push(rec); } }
+    for (const [pid, g] of partPieces) {
+      const rec = buildFeat(pid, g);
+      if (!rec) continue;
+      const parentH = rec.parentId ? buildingHeightById.get(rec.parentId) : undefined;
+      if (parentH === undefined || rec.hgt > parentH + 2) feats.push(rec);
+    }
+    feats.sort((a, b) => a.hgt - b.hgt);
+
+    const paintedMask = new Uint8Array(1024 * 1024);
+    for (const f of feats) {
+      const [x0, y0, x1, y1] = f.box;
+      const svg = makeSinosphereExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
+        w: x1 - x0, h: y1 - y0, ox: x0, oy: y0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt,
+      });
+      await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, true);
+    }
+
+    // Exposed flat-grey whitebox structures -> Chinese pagoda roofs
+    const exposedSlabs = detectExposedSlabs(base, paintedMask, 1024, 1024);
+    for (const slab of exposedSlabs) {
+      const [bx0, by0, bx1, by1] = slab.box;
+      const x0 = Math.max(0, Math.floor(bx0 - 12)), y0 = Math.max(0, Math.floor(by0 - 20));
+      const x1 = Math.min(1024, Math.ceil(bx1 + 12)), y1 = Math.min(1024, Math.ceil(by1 + 8));
+      if (x1 - x0 < 4 || y1 - y0 < 4) continue;
+      const svg = makePagodaRoofOnlySvg((slab.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, slab, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
+      await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
+      totalSlabs++;
+    }
+
+    // CBD-only Chinatown Paifang entrance gates
+    if (feats.filter(f => f.hgt >= 40).length >= 10) {
+      try {
+        const tt = await pmT.getZxy(14, x14, y14);
+        if (tt) {
+          const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
+          const gates = selectCbdGateSites(vtT.layers.segment, feats);
+          for (const g of gates) {
+            const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
+            const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
+            const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
+            if (x1 - x0 < 4 || y1 - y0 < 4) continue;
+            const svg = makePaifangGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
+            await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
+            totalGates++;
+          }
+        }
+      } catch (e) { console.log("  paifang gate error", x14, y14, e.message); }
+    }
+
+    // Elevated Chongqing "Crystal" horizontal tubular skybridges spanning CBD skyscrapers
+    // Strictly clipped against roofMask so bridges NEVER overlap the top of any building.
+    const roofMask = buildRoofMask(feats, 1024, 1024);
+    const crystalBridges = selectCbdSkybridges(feats, { roofMask });
+    for (const br of crystalBridges) {
+      const x0 = Math.max(0, Math.floor(Math.min(br.a.x, br.b.x) - br.bridgeH * 0.25 - 22));
+      const y0 = Math.max(0, Math.floor(Math.min(br.a.y, br.b.y) - br.bridgeH - 20));
+      const x1 = Math.min(1024, Math.ceil(Math.max(br.a.x, br.b.x) + 22));
+      const y1 = Math.min(1024, Math.ceil(Math.max(br.a.y, br.b.y) + 16));
+      if (x1 - x0 < 6 || y1 - y0 < 6) continue;
+      const svg = makeChongqingCrystalBridgeSvg(br, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
+      await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false, roofMask);
+    }
+
+    if (feats.length === 0 && exposedSlabs.length === 0) {
+      for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
+    } else {
+      for (const t of srcTiles) {
+        const tbuf = Buffer.alloc(512 * 512 * 3);
+        for (let yy = 0; yy < 512; yy++) base.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
+        const webp = await sharp(tbuf, { raw: { width: 512, height: 512, channels: 3 } }).webp({ quality: A.quality, effort: 4 }).toBuffer();
+        appendTile(t.x, t.y, webp);
+      }
+    }
+    if ((ci + 1) % 10 === 0 || ci + 1 === myCells.length) {
+      console.log(`[part ${A.part}] ${ci + 1}/${myCells.length} (${x14}/${y14}) feats=${feats.length} slabs=${exposedSlabs.length} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    }
+  }
+
+  hdr.writeUInt32LE(tilesWritten, 0);
+  fs.writeSync(sfd, hdr, 0, 4, 0);
+  fs.closeSync(sfd);
+  wbSrc.close();
+
+  const shardKey = `tmp/sinosphere-build/${A.slug}/${A.runId}/part-${A.part}.bin`;
+  console.log(`[part ${A.part}] uploading ${tilesWritten} tiles (${(fs.statSync(shardPath).size / 1e6).toFixed(1)} MB) -> r2:${BUCKET}/${shardKey} (slabs=${totalSlabs}, gates=${totalGates}, elapsed=${((Date.now() - tStart) / 1000).toFixed(0)}s)`);
+  await uploadR2File(s3, shardKey, shardPath);
+}
+
+// ---- Assemble mode: merge all shards into PMTiles v3, backup existing R2 target, upload & cleanup ----
+const writeVarint = (buf, n) => { let v = n; while (v >= 0x80) { buf.push((v % 0x80) | 0x80); v = Math.floor(v / 0x80); } buf.push(v); };
+function serializeDirectory(entries) {
+  const bytes = [];
+  writeVarint(bytes, entries.length);
+  let lastId = 0;
+  for (const e of entries) { writeVarint(bytes, e.tileId - lastId); lastId = e.tileId; }
+  for (const e of entries) writeVarint(bytes, e.runLength);
+  for (const e of entries) writeVarint(bytes, e.length);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (i > 0 && e.offset === entries[i - 1].offset + entries[i - 1].length) writeVarint(bytes, 0);
+    else writeVarint(bytes, e.offset + 1);
+  }
+  return Buffer.from(bytes);
+}
+
+async function runAssemble(A) {
+  const s3 = makeS3();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `sino-asm-${A.slug}-`));
+  const wbPath = path.join(tmpDir, "whitebox.pmtiles");
+  const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
+  console.log(`[assemble] downloading source header/archive r2:${BUCKET}/${srcKey}`);
+  await downloadR2(s3, srcKey, wbPath);
+  const { header: srcH, z15, otherTiles } = await enumerateSourceTiles(wbPath);
+  console.log(`[assemble] source z15=${z15.length}, otherZooms=${otherTiles.length}`);
+
+  // Download all shard files and index every tile location (file + byte offset + length)
+  const tileIndex = new Map();
+  const shardPaths = [];
+  for (let p = 0; p < A.parts; p++) {
+    const skey = `tmp/sinosphere-build/${A.slug}/${A.runId}/part-${p}.bin`;
+    const spath = path.join(tmpDir, `part-${p}.bin`);
+    await downloadR2(s3, skey, spath);
+    shardPaths.push({ p, skey, spath });
+    const fd = fs.openSync(spath, "r");
+    const hbuf = Buffer.alloc(4);
+    fs.readSync(fd, hbuf, 0, 4, 0);
+    const count = hbuf.readUInt32LE(0);
+    let pos = 4;
+    const rec = Buffer.alloc(12);
+    for (let i = 0; i < count; i++) {
+      fs.readSync(fd, rec, 0, 12, pos);
+      const x = rec.readUInt32LE(0), y = rec.readUInt32LE(4), len = rec.readUInt32LE(8);
+      pos += 12;
+      const tileId = zxyToTileId(15, x, y);
+      tileIndex.set(tileId, { tileId, file: spath, offset: pos, length: len });
+      pos += len;
+    }
+    fs.closeSync(fd);
+    console.log(`[assemble] indexed part ${p}: ${count} tiles`);
+  }
+
+  // Include any non-z15 zoom tiles from source archive untouched
+  for (const ot of otherTiles) {
+    if (!tileIndex.has(ot.tileId)) tileIndex.set(ot.tileId, { tileId: ot.tileId, file: wbPath, offset: ot.offset, length: ot.length });
+  }
+  const missing = z15.filter(([x, y]) => !tileIndex.has(zxyToTileId(15, x, y)));
+  if (missing.length > 0) throw new Error(`Missing ${missing.length} z15 tiles (e.g. ${missing[0].join("/")})`);
+
+  const sorted = [...tileIndex.values()].sort((a, b) => a.tileId - b.tileId);
+  let off = 0;
+  const entries = sorted.map(t => { const e = { tileId: t.tileId, offset: off, length: t.length, runLength: 1, file: t.file, srcOffset: t.offset }; off += t.length; return e; });
+
+  const LEAF = 1500;
+  const leaves = [];
+  const rootEntries = [];
+  let leafOff = 0;
+  for (let i = 0; i < entries.length; i += LEAF) {
+    const chunk = entries.slice(i, i + LEAF).map(e => ({ tileId: e.tileId, offset: e.offset, length: e.length, runLength: 1 }));
+    const gz = gzipSync(serializeDirectory(chunk), { level: 9 });
+    rootEntries.push({ tileId: chunk[0].tileId, offset: leafOff, length: gz.length, runLength: 0 });
+    leafOff += gz.length;
+    leaves.push(gz);
+  }
+  const rootGz = gzipSync(serializeDirectory(rootEntries), { level: 9 });
+  const meta = {
+    name: `${A.slug}-sinosphere`, format: "webp", type: "baselayer",
+    minzoom: String(srcH.minZoom), maxzoom: String(srcH.maxZoom),
+    version: "sinosphere-pagoda-gates-v1",
+    description: `${A.slug}-whitebox-topdown re-skinned in Sinosphere 58-color palette with Chinese pagoda roofs (swept concave eaves, upturned horns, ribbed tiles, multi-tier tower crowns), Overture building+building_part merging, exposed grey slab pagoda roofing, and CBD Chinatown Paifang entrance gates (seed ${A.seed})`,
+  };
+  const metaGz = gzipSync(Buffer.from(JSON.stringify(meta)), { level: 9 });
+
+  const outPath = path.join(tmpDir, `${A.slug}-sinosphere.pmtiles`);
+  const header = Buffer.alloc(127);
+  header.write("PMTiles", 0, "ascii"); header.writeUInt8(3, 7);
+  const w64 = (o2, v) => { header.writeUInt32LE(v >>> 0, o2); header.writeUInt32LE(Math.floor(v / 4294967296) >>> 0, o2 + 4); };
+  const rootOffset = 127, metaOffset = rootOffset + rootGz.length, leafOffset = metaOffset + metaGz.length, tileOffset = leafOffset + leafOff;
+  w64(8, rootOffset); w64(16, rootGz.length); w64(24, metaOffset); w64(32, metaGz.length);
+  w64(40, leafOffset); w64(48, leafOff); w64(56, tileOffset); w64(64, off);
+  w64(72, entries.length); w64(80, entries.length); w64(88, entries.length);
+  header.writeUInt8(1, 96); header.writeUInt8(2, 97); header.writeUInt8(1, 98); header.writeUInt8(4, 99);
+  header.writeUInt8(srcH.minZoom, 100); header.writeUInt8(srcH.maxZoom, 101);
+  header.writeInt32LE(Math.round(srcH.minLon * 1e7), 102); header.writeInt32LE(Math.round(srcH.minLat * 1e7), 106);
+  header.writeInt32LE(Math.round(srcH.maxLon * 1e7), 110); header.writeInt32LE(Math.round(srcH.maxLat * 1e7), 114);
+  header.writeUInt8(srcH.centerZoom || 15, 118);
+  header.writeInt32LE(Math.round(srcH.centerLon * 1e7), 119); header.writeInt32LE(Math.round(srcH.centerLat * 1e7), 123);
+
+  const outFd = fs.openSync(outPath, "w");
+  fs.writeSync(outFd, header); fs.writeSync(outFd, rootGz); fs.writeSync(outFd, metaGz);
+  for (const l of leaves) fs.writeSync(outFd, l);
+
+  // Open each source/shard file once for fast streaming copy
+  const fdMap = new Map();
+  const getFd = (p) => { if (!fdMap.has(p)) fdMap.set(p, fs.openSync(p, "r")); return fdMap.get(p); };
+  let buf = Buffer.alloc(1 << 20);
+  for (const e of entries) {
+    if (e.length > buf.length) buf = Buffer.alloc(e.length);
+    const n = fs.readSync(getFd(e.file), buf, 0, e.length, e.srcOffset);
+    if (n !== e.length) throw new Error(`short read ${n} != ${e.length}`);
+    fs.writeSync(outFd, buf, 0, n);
+  }
+  fs.closeSync(outFd);
+  for (const fd of fdMap.values()) fs.closeSync(fd);
+  console.log(`[assemble] wrote ${outPath} (${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${entries.length} tiles)`);
+
+  // Verify assembled PMTiles
+  const vSrc = new FdSource(outPath);
+  const vPm = new PMTiles(vSrc);
+  const vh = await vPm.getHeader();
+  const vm = await vPm.getMetadata();
+  for (let i = 0; i < Math.min(10, z15.length); i++) {
+    const [x, y] = z15[Math.floor((i / 10) * z15.length)];
+    const t = await vPm.getZxy(15, x, y);
+    if (!t || !t.data || t.data.byteLength < 64) throw new Error(`verification failed on 15/${x}/${y}`);
+  }
+  vSrc.close();
+  console.log(`[assemble] verified PMTiles v3: tiles=${vh.numAddressedTiles}, name=${vm.name}`);
+
+  // Mandatory pre-patch backup before overwriting live R2 target
+  const destKey = `data/${A.slug}-2d/${A.slug}-sinosphere.pmtiles`;
+  if (await headExists(s3, destKey)) {
+    const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const backupKey = `backups/pmtiles/${ymd}/${A.slug}-sinosphere.pmtiles`;
+    console.log(`[assemble] backing up existing r2:${BUCKET}/${destKey} -> r2:${BUCKET}/${backupKey}`);
+    await s3.send(new CopyObjectCommand({ Bucket: BUCKET, CopySource: `${BUCKET}/${destKey}`, Key: backupKey }));
+  }
+
+  console.log(`[assemble] uploading r2:${BUCKET}/${destKey}...`);
+  await uploadR2File(s3, destKey, outPath);
+  console.log(`[assemble] uploaded r2:${BUCKET}/${destKey}`);
+
+  // Clean up temporary shard objects
+  for (const s of shardPaths) {
+    try { await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: s.skey })); } catch {}
+  }
+  console.log(`[assemble] cleaned up ${shardPaths.length} temp shards. DONE!`);
+}
+
+async function main() {
+  const A = parseArgs(process.argv.slice(2));
+  if (A.worker) await runWorker(A);
+  else if (A.assemble) await runAssemble(A);
+  else { console.error("Specify --worker or --assemble"); process.exit(1); }
+}
+
+main().catch((e) => { console.error("FATAL", e); process.exit(1); });

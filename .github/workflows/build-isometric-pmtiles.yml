@@ -1,13 +1,13 @@
-name: Build Whitebox Exterior PMTiles (48-colour skin)
+name: Build Isometric PMTiles (48-colour skin)
 
 # Re-skins building exteriors of <city>-whitebox-topdown.pmtiles with the isometric.nyc 48-colour
 # SVG palette (scripts/build_whitebox_exterior_pmtiles.mjs) and uploads the result to R2 as
-#   data/<city>-2d/<city>-whitebox-topdown-exterior48.pmtiles
+#   data/<city>-2d/<city>-isometric.pmtiles
 # Buildings split across tile borders are merged per Overture building id and skinned with one
 # seed, so there are no exterior seams between z15 tiles.
 #
 # Sharded cities (shards > 1) build part archives under
-#   data/<city>-2d/whitebox-topdown-exterior48-parts/<city>-part-<i>of<N>.pmtiles
+#   data/<city>-2d/isometric-parts/<city>-part-<i>of<N>.pmtiles
 # which the merge job combines into the final archive and then deletes.
 
 on:
@@ -19,7 +19,7 @@ on:
         default: "newyork"
         type: string
       force:
-        description: "Rebuild even if <city>-whitebox-topdown-exterior48.pmtiles already exists in R2"
+        description: "Rebuild even if <city>-isometric.pmtiles already exists in R2"
         required: false
         default: false
         type: boolean
@@ -92,9 +92,9 @@ jobs:
             const merges = [];
             for (const c of selected) {
               const srcKey = "data/" + c.city + "-2d/" + c.city + "-whitebox-topdown.pmtiles";
-              const outKey = "data/" + c.city + "-2d/" + c.city + "-whitebox-topdown-exterior48.pmtiles";
+              const outKey = "data/" + c.city + "-2d/" + c.city + "-isometric.pmtiles";
               if ((await size(srcKey)) < 1000) { console.log("skip (no whitebox-topdown source in R2):", c.city); continue; }
-              if (!force && (await size(outKey)) > 1000) { console.log("skip (exterior48 already in R2):", c.city); continue; }
+              if (!force && (await size(outKey)) > 1000) { console.log("skip (isometric already in R2):", c.city); continue; }
               const shards = Math.max(1, Math.min(shardsIn, Number(c.z14) || 1));
               for (let i = 0; i < shards; i++) build.push({ city: c.city, shard: i, shards });
               if (shards > 1) merges.push({ city: c.city, shards });
@@ -123,7 +123,7 @@ jobs:
           node-version: "22"
       - name: Install dependencies
         run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf@3.2.1 polygon-clipping @aws-sdk/client-s3
-      - name: Build exterior-skin whitebox pmtiles
+      - name: Build isometric whitebox pmtiles
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -152,7 +152,7 @@ jobs:
           node-version: "22"
       - name: Install merge deps
         run: npm install --no-save --no-audit --no-fund pmtiles @aws-sdk/client-s3
-      - name: Merge exterior-skin parts and upload
+      - name: Merge isometric parts and upload
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -160,4 +160,4 @@ jobs:
         run: |
           FORCE_ARG=""
           if [ "${{ inputs.force }}" = "true" ]; then FORCE_ARG="--force"; fi
-          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant exterior48 --upload ${FORCE_ARG}
+          node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant isometric --upload ${FORCE_ARG}

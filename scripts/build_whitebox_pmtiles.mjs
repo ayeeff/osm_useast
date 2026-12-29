@@ -723,7 +723,8 @@ if (!satPath && s3) {
   satPath = await tryDownloadR2(s3, `data/${CITY}-2d/${CITY}-satellite.pmtiles`, path.join(WORK_DIR, `${CITY}-satellite.pmtiles`));
 }
 const pmSat = satPath && fs.existsSync(satPath) ? new PMTiles(new FdSource(satPath)) : null;
-if (pmSat) console.log(`[${CITY}] satellite guidance enabled: ${satPath}`);
+const satMaxZ = pmSat ? Math.min(14, (await pmSat.getHeader()).maxZoom) : 14;
+if (pmSat) console.log(`[${CITY}] satellite guidance enabled: ${satPath} (satMaxZ=${satMaxZ})`);
 
 // enumerate z14 cells (all 4 z15 children present)
 async function listZ14Cells(pm, h) {
@@ -1027,9 +1028,23 @@ async function renderCell(x14, y14) {
   let satRaw = null;
   if (LOOKV2 && TOPDOWN && pmSat) {
     try {
-      const sr = await pmSat.getZxy(14, x14, y14);
+      const dz = Math.max(0, 14 - satMaxZ);
+      const sx = x14 >> dz, sy = y14 >> dz;
+      const sr = await pmSat.getZxy(satMaxZ, sx, sy);
       if (sr && sr.data && sr.data.byteLength) {
-        satRaw = await sharp(Buffer.from(sr.data)).removeAlpha().resize(1024, 1024, { kernel: "cubic" }).raw().toBuffer();
+        if (dz === 0) {
+          satRaw = await sharp(Buffer.from(sr.data)).removeAlpha().resize(1024, 1024, { kernel: "cubic" }).raw().toBuffer();
+        } else {
+          const base256 = await sharp(Buffer.from(sr.data)).removeAlpha().resize(256, 256, { fit: "fill" }).raw().toBuffer();
+          const sub = 256 >> dz;
+          const ox = (x14 & ((1 << dz) - 1)) * sub;
+          const oy = (y14 & ((1 << dz) - 1)) * sub;
+          satRaw = await sharp(base256, { raw: { width: 256, height: 256, channels: 3 } })
+            .extract({ left: ox, top: oy, width: sub, height: sub })
+            .resize(1024, 1024, { kernel: "cubic" })
+            .raw()
+            .toBuffer();
+        }
       }
     } catch {}
   }

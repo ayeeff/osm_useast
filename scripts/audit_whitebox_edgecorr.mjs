@@ -200,8 +200,10 @@ const satSrc = new FdSource(satPath);
 const wbPm = new PMTiles(wbSrc);
 const satPm = new PMTiles(satSrc);
 const wbHdr = await wbPm.getHeader();
+const satHdr = await satPm.getHeader();
+const satZ = Math.min(14, satHdr.maxZoom);
 const allZ15 = await listAllZ15(wbPm, wbHdr);
-console.log(`[${args.city}] auditing 100% of z15 tiles: ${allZ15.length}`);
+console.log(`[${args.city}] auditing 100% of z15 tiles: ${allZ15.length} (satellite maxZoom=${satHdr.maxZoom}, using z${satZ})`);
 
 // Group z15 tiles by parent z14 tile so each z14 satellite tile is decoded once
 const parents = new Map();
@@ -227,9 +229,23 @@ let pIdx = 0, doneZ15 = 0;
 async function worker() {
   while (pIdx < parentList.length) {
     const p = parentList[pIdx++];
-    const satR = await satPm.getZxy(14, p.x14, p.y14);
+    const dz = Math.max(0, 14 - satZ);
+    const satR = await satPm.getZxy(satZ, p.x14 >> dz, p.y14 >> dz);
     if (!satR || !satR.data || !satR.data.byteLength) { missingSatParent += p.children.length; continue; }
-    const satRgb256 = await sharp(Buffer.from(satR.data)).removeAlpha().resize(256, 256, { fit: "fill" }).raw().toBuffer();
+    let satRgb256;
+    if (dz === 0) {
+      satRgb256 = await sharp(Buffer.from(satR.data)).removeAlpha().resize(256, 256, { fit: "fill" }).raw().toBuffer();
+    } else {
+      const base256 = await sharp(Buffer.from(satR.data)).removeAlpha().resize(256, 256, { fit: "fill" }).raw().toBuffer();
+      const sub = 256 >> dz;
+      const ox = (p.x14 & ((1 << dz) - 1)) * sub;
+      const oy = (p.y14 & ((1 << dz) - 1)) * sub;
+      satRgb256 = await sharp(base256, { raw: { width: 256, height: 256, channels: 3 } })
+        .extract({ left: ox, top: oy, width: sub, height: sub })
+        .resize(256, 256, { kernel: "cubic" })
+        .raw()
+        .toBuffer();
+    }
 
     for (const c of p.children) {
       const wbR = await wbPm.getZxy(15, c.x, c.y);
@@ -325,6 +341,8 @@ const report = {
   wbSizeMB: +(wbHead.size / 1048576).toFixed(2),
   wbLastModified: wbHead.lastModified,
   satSizeMB: +(satHead.size / 1048576).toFixed(2),
+  satMaxZoom: satHdr.maxZoom,
+  satCompareZoom: satZ,
   totalZ15Tiles: allZ15.length,
   comparedZ15Tiles: edgeCorrs.length,
   missingSatParentTiles: missingSatParent,

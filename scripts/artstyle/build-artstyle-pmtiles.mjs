@@ -28,7 +28,7 @@ const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.a
 const VALID_STYLES = new Set(["cyberpunk", "magical", "rainforest"]);
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", style: "cyberpunk", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, limitCells: 0 };
+  const a = { slug: "newyork", style: "cyberpunk", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: 4 };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -40,12 +40,15 @@ function parseArgs(argv) {
     else if (k === "--quality") { a.quality = Number(v); i++; }
     else if (k === "--chunk") { a.chunk = Number(v); i++; }
     else if (k === "--limit-cells") { a.limitCells = Number(v); i++; }
+    else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
     else if (k === "--worker") a.worker = true;
     else if (k === "--assemble") a.assemble = true;
   }
   if (!VALID_STYLES.has(a.style)) throw new Error(`Unsupported --style "${a.style}" (expected cyberpunk|magical|rainforest)`);
   return a;
 }
+
+const stripSvg = (s) => { const i0 = s.indexOf(">") + 1, i1 = s.lastIndexOf("</svg>"); return i0 > 0 && i1 > i0 ? s.slice(i0, i1) : ""; };
 
 function makeS3() {
   const accountId = process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -276,21 +279,24 @@ async function runWorker(A) {
   const pmWB = new PMTiles(wbSrc);
   const pmB = new PMTiles(new HttpsSource(OVERTURE_URL));
   const pmT = new PMTiles(new HttpsSource(OVERTURE_TRANS_URL));
-  const ovCache = new LruMap(18);
-  const getLayer = async (cx, cy) => {
+  const ovCache = new LruMap(36);
+  const getLayer = (cx, cy) => {
     const key = `${cx}_${cy}`;
-    let v = ovCache.get(key);
-    if (v !== undefined) return v;
-    let layers = null;
-    try {
-      const bt = await pmB.getZxy(14, cx, cy);
-      if (bt) {
-        const vt = new VectorTile(new Pbf(Buffer.from(bt.data)));
-        layers = { building: vt.layers.building || null, building_part: vt.layers.building_part || null };
-      }
-    } catch (e) { console.log("  overture fetch error", cx, cy, e.message); }
-    ovCache.set(key, layers);
-    return layers;
+    let p = ovCache.get(key);
+    if (p !== undefined) return p;
+    p = (async () => {
+      let layers = null;
+      try {
+        const bt = await pmB.getZxy(14, cx, cy);
+        if (bt) {
+          const vt = new VectorTile(new Pbf(Buffer.from(bt.data)));
+          layers = { building: vt.layers.building || null, building_part: vt.layers.building_part || null };
+        }
+      } catch (e) { console.log("  overture fetch error", cx, cy, e.message); }
+      return layers;
+    })();
+    ovCache.set(key, p);
+    return p;
   };
 
   const shardPath = path.join(tmpDir, `part-${A.part}.bin`);
@@ -328,8 +334,8 @@ async function runWorker(A) {
     return any;
   };
 
-  for (let ci = 0; ci < myCells.length; ci++) {
-    const [x14, y14] = myCells[ci];
+  let nextCell = 0, doneCells = 0;
+  const processCell = async (x14, y14) => {
     const t0 = Date.now();
     const base = Buffer.alloc(1024 * 1024 * 3);
     const srcTiles = [];
@@ -342,7 +348,7 @@ async function runWorker(A) {
       const { data } = await sharp(buf).removeAlpha().toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
       for (let yy = 0; yy < 512; yy++) data.copy(base, ((qy * 512 + yy) * 1024 + qx * 512) * 3, yy * 512 * 3, (yy + 1) * 512 * 3);
     }
-    if (srcTiles.length === 0) continue;
+    if (srcTiles.length === 0) return;
 
     const lat = (tileLat(y14, 14) + tileLat(y14 + 1, 14)) / 2;
     const MPP = footprintM(14, lat) / 1024;
@@ -424,23 +430,26 @@ async function runWorker(A) {
     feats.sort((a, b) => a.hgt - b.hgt);
 
     const paintedMask = new Uint8Array(1024 * 1024);
-    for (const f of feats) {
-      const [x0, y0, x1, y1] = f.box;
-      const svg = skin.makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
-        w: x1 - x0, h: y1 - y0, ox: x0, oy: y0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt,
-      });
-      await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, true);
+    if (feats.length > 0) {
+      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
+      for (const f of feats) {
+        svgParts.push(stripSvg(skin.makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
+          w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt,
+        })));
+      }
+      svgParts.push("</svg>");
+      await compositeSvg(base, paintedMask, svgParts.join(""), 0, 0, 1024, 1024, true);
     }
 
     const exposedSlabs = detectExposedSlabs(base, paintedMask, 1024, 1024);
-    for (const slab of exposedSlabs) {
-      const [bx0, by0, bx1, by1] = slab.box;
-      const x0 = Math.max(0, Math.floor(bx0 - 12)), y0 = Math.max(0, Math.floor(by0 - 20));
-      const x1 = Math.min(1024, Math.ceil(bx1 + 12)), y1 = Math.min(1024, Math.ceil(by1 + 8));
-      if (x1 - x0 < 4 || y1 - y0 < 4) continue;
-      const svg = skin.makeSlabRoofSvg((slab.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, slab, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
-      await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
-      totalSlabs++;
+    if (exposedSlabs.length > 0) {
+      const slabParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
+      for (const slab of exposedSlabs) {
+        slabParts.push(stripSvg(skin.makeSlabRoofSvg((slab.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, slab, { w: 1024, h: 1024, ox: 0, oy: 0 })));
+        totalSlabs++;
+      }
+      slabParts.push("</svg>");
+      await compositeSvg(base, paintedMask, slabParts.join(""), 0, 0, 1024, 1024, false);
     }
 
     if (feats.filter(f => f.hgt >= 40).length >= 10) {
@@ -483,17 +492,25 @@ async function runWorker(A) {
     if (feats.length === 0 && exposedSlabs.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
     } else {
-      for (const t of srcTiles) {
+      const encoded = await Promise.all(srcTiles.map(async (t) => {
         const tbuf = Buffer.alloc(512 * 512 * 3);
         for (let yy = 0; yy < 512; yy++) base.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
         const webp = await sharp(tbuf, { raw: { width: 512, height: 512, channels: 3 } }).webp({ quality: A.quality, effort: 4 }).toBuffer();
-        appendTile(t.x, t.y, webp);
-      }
+        return { x: t.x, y: t.y, webp };
+      }));
+      for (const e of encoded) appendTile(e.x, e.y, e.webp);
     }
-    if ((ci + 1) % 10 === 0 || ci + 1 === myCells.length) {
-      console.log(`[${A.style} part ${A.part}] ${ci + 1}/${myCells.length} (${x14}/${y14}) feats=${feats.length} slabs=${exposedSlabs.length} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    doneCells++;
+    if (doneCells % 10 === 0 || doneCells === myCells.length) {
+      console.log(`[${A.style} part ${A.part}] ${doneCells}/${myCells.length} (${x14}/${y14}) feats=${feats.length} slabs=${exposedSlabs.length} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(A.concurrency, Math.max(1, myCells.length)) }, async () => {
+    while (nextCell < myCells.length) {
+      const [x14, y14] = myCells[nextCell++];
+      await processCell(x14, y14);
+    }
+  }));
 
   hdr.writeUInt32LE(tilesWritten, 0);
   fs.writeSync(sfd, hdr, 0, 4, 0);

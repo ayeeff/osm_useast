@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// scripts/exterior48/build-exterior48-pmtiles.mjs
+// scripts/isometric/build-isometric-pmtiles.mjs
 // Rebuilds R2 globe `data/<slug>-2d/<slug>-isometric.pmtiles` from
 // `data/<slug>-2d/<slug>-whitebox-topdown.pmtiles` using iso-exterior-svg.mjs (48-color palette
 // + isometric pitched roofs with ridges, shingle seams, dormers, and chimneys on non-skyscrapers < 35m).
@@ -23,7 +23,7 @@ const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3 };
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, concurrency: 4 };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -33,11 +33,14 @@ function parseArgs(argv) {
     else if (k === "--seed") { a.seed = Number(v); i++; }
     else if (k === "--quality") { a.quality = Number(v); i++; }
     else if (k === "--chunk") { a.chunk = Number(v); i++; }
+    else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
     else if (k === "--worker") a.worker = true;
     else if (k === "--assemble") a.assemble = true;
   }
   return a;
 }
+
+const stripSvg = (s) => { const i0 = s.indexOf(">") + 1, i1 = s.lastIndexOf("</svg>"); return i0 > 0 && i1 > i0 ? s.slice(i0, i1) : ""; };
 
 function makeS3() {
   const accountId = process.env.CF_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -265,21 +268,24 @@ async function runWorker(A) {
   const wbSrc = new FdSource(wbPath);
   const pmWB = new PMTiles(wbSrc);
   const pmB = new PMTiles(new HttpsSource(OVERTURE_URL));
-  const ovCache = new LruMap(18);
-  const getLayer = async (cx, cy) => {
+  const ovCache = new LruMap(36);
+  const getLayer = (cx, cy) => {
     const key = `${cx}_${cy}`;
-    let v = ovCache.get(key);
-    if (v !== undefined) return v;
-    let layers = null;
-    try {
-      const bt = await pmB.getZxy(14, cx, cy);
-      if (bt) {
-        const vt = new VectorTile(new Pbf(Buffer.from(bt.data)));
-        layers = { building: vt.layers.building || null, building_part: vt.layers.building_part || null };
-      }
-    } catch (e) { console.log("  overture fetch error", cx, cy, e.message); }
-    ovCache.set(key, layers);
-    return layers;
+    let p = ovCache.get(key);
+    if (p !== undefined) return p;
+    p = (async () => {
+      let layers = null;
+      try {
+        const bt = await pmB.getZxy(14, cx, cy);
+        if (bt) {
+          const vt = new VectorTile(new Pbf(Buffer.from(bt.data)));
+          layers = { building: vt.layers.building || null, building_part: vt.layers.building_part || null };
+        }
+      } catch (e) { console.log("  overture fetch error", cx, cy, e.message); }
+      return layers;
+    })();
+    ovCache.set(key, p);
+    return p;
   };
 
   const shardPath = path.join(tmpDir, `part-${A.part}.bin`);
@@ -296,8 +302,8 @@ async function runWorker(A) {
     tilesWritten++;
   };
 
-  for (let ci = 0; ci < myCells.length; ci++) {
-    const [x14, y14] = myCells[ci];
+  let nextCell = 0, doneCells = 0;
+  const processCell = async (x14, y14) => {
     const t0 = Date.now();
     const base = Buffer.alloc(1024 * 1024 * 3);
     const srcTiles = [];
@@ -310,7 +316,7 @@ async function runWorker(A) {
       const { data } = await sharp(buf).removeAlpha().toColourspace("srgb").raw().toBuffer({ resolveWithObject: true });
       for (let yy = 0; yy < 512; yy++) data.copy(base, ((qy * 512 + yy) * 1024 + qx * 512) * 3, yy * 512 * 3, (yy + 1) * 512 * 3);
     }
-    if (srcTiles.length === 0) continue;
+    if (srcTiles.length === 0) return;
 
     // Water-like mask of the (already water-cleaned) whitebox-topdown base: blue pixels are water
     // (deep blue after gradeV2, also catches darker shadowed water); every non-solid land patch
@@ -491,44 +497,44 @@ async function runWorker(A) {
     if (feats.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
     } else {
+      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
       for (const f of feats) {
-        const [x0, y0, x1, y1] = f.box;
-        const w = x1 - x0, h = y1 - y0;
-        const svg = makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
-          w, h, ox: x0, oy: y0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt,
-        });
-        const { data: rast, info } = await sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
-        if (info.width !== w || info.height !== h || info.channels !== 4) continue;
-        for (let yy = 0; yy < h; yy++) {
-          let ti = yy * w * 4, bi = ((y0 + yy) * 1024 + x0) * 3;
-          for (let xx = 0; xx < w; xx++, ti += 4, bi += 3) {
-            const a = rast[ti + 3];
-            if (a === 0) continue;
-            const al = a / 255, ia = 1 - al;
-            base[bi] = Math.round(base[bi] * ia + rast[ti] * al);
-            base[bi + 1] = Math.round(base[bi + 1] * ia + rast[ti + 1] * al);
-            base[bi + 2] = Math.round(base[bi + 2] * ia + rast[ti + 2] * al);
-          }
-        }
+        svgParts.push(stripSvg(makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
+          w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt,
+        })));
       }
-      for (const t of srcTiles) {
+      svgParts.push("</svg>");
+      const compBase = await sharp(base, { raw: { width: 1024, height: 1024, channels: 3 } })
+        .composite([{ input: Buffer.from(svgParts.join("")) }])
+        .removeAlpha()
+        .raw()
+        .toBuffer();
+      const encoded = await Promise.all(srcTiles.map(async (t) => {
         const tbuf = Buffer.alloc(512 * 512 * 3);
-        for (let yy = 0; yy < 512; yy++) base.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
+        for (let yy = 0; yy < 512; yy++) compBase.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
         const webp = await sharp(tbuf, { raw: { width: 512, height: 512, channels: 3 } }).webp({ quality: A.quality, effort: 4 }).toBuffer();
-        appendTile(t.x, t.y, webp);
-      }
+        return { x: t.x, y: t.y, webp };
+      }));
+      for (const e of encoded) appendTile(e.x, e.y, e.webp);
     }
-    if ((ci + 1) % 10 === 0 || ci + 1 === myCells.length) {
-      console.log(`[part ${A.part}] ${ci + 1}/${myCells.length} (${x14}/${y14}) feats=${feats.length} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    doneCells++;
+    if (doneCells % 10 === 0 || doneCells === myCells.length) {
+      console.log(`[part ${A.part}] ${doneCells}/${myCells.length} (${x14}/${y14}) feats=${feats.length} ${((Date.now() - t0) / 1000).toFixed(1)}s`);
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(A.concurrency, Math.max(1, myCells.length)) }, async () => {
+    while (nextCell < myCells.length) {
+      const [x14, y14] = myCells[nextCell++];
+      await processCell(x14, y14);
+    }
+  }));
 
   hdr.writeUInt32LE(tilesWritten, 0);
   fs.writeSync(sfd, hdr, 0, 4, 0);
   fs.closeSync(sfd);
   wbSrc.close();
 
-  const shardKey = `tmp/exterior48-build/${A.slug}/${A.runId}/part-${A.part}.bin`;
+  const shardKey = `tmp/isometric-build/${A.slug}/${A.runId}/part-${A.part}.bin`;
   console.log(`[part ${A.part}] uploading ${tilesWritten} tiles (${(fs.statSync(shardPath).size / 1e6).toFixed(1)} MB) -> r2:${BUCKET}/${shardKey} (${((Date.now() - tStart) / 1000).toFixed(0)}s)`);
   await uploadR2File(s3, shardKey, shardPath);
 }
@@ -551,7 +557,7 @@ function serializeDirectory(entries) {
 
 async function runAssemble(A) {
   const s3 = makeS3();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `ext48-asm-${A.slug}-`));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `iso-asm-${A.slug}-`));
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
   const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
   await downloadR2(s3, srcKey, wbPath);
@@ -559,7 +565,7 @@ async function runAssemble(A) {
 
   const tileIndex = new Map(), shardPaths = [];
   for (let p = 0; p < A.parts; p++) {
-    const skey = `tmp/exterior48-build/${A.slug}/${A.runId}/part-${p}.bin`;
+    const skey = `tmp/isometric-build/${A.slug}/${A.runId}/part-${p}.bin`;
     const spath = path.join(tmpDir, `part-${p}.bin`);
     await downloadR2(s3, skey, spath);
     shardPaths.push({ p, skey, spath });

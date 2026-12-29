@@ -1415,7 +1415,7 @@ if (args.upload) {
     const runId = `wb-${Date.now()}`;
     for (const style of LINKED_STYLES) {
       const script = style === "isometric"
-        ? path.join(SCRIPT_DIR, "exterior48", "build-exterior48-pmtiles.mjs")
+        ? path.join(SCRIPT_DIR, "isometric", "build-isometric-pmtiles.mjs")
         : style === "sinosphere"
         ? path.join(SCRIPT_DIR, "sinosphere", "build-sinosphere-pmtiles.mjs")
         : path.join(SCRIPT_DIR, "artstyle", "build-artstyle-pmtiles.mjs");

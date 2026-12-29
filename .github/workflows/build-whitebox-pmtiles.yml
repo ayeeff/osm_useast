@@ -285,7 +285,7 @@ jobs:
         run: |
           STYLE="${{ matrix.entry.style }}"
           if [ "$STYLE" = "isometric" ]; then
-            node --dns-result-order=ipv4first scripts/exterior48/build-exterior48-pmtiles.mjs \
+            node --dns-result-order=ipv4first scripts/isometric/build-isometric-pmtiles.mjs \
               --worker --slug "${{ matrix.entry.city }}" --part ${{ matrix.entry.part }} --parts ${{ matrix.entry.parts }} \
               --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
           elif [ "$STYLE" = "sinosphere" ]; then
@@ -323,7 +323,7 @@ jobs:
         run: |
           STYLE="${{ matrix.entry.style }}"
           if [ "$STYLE" = "isometric" ]; then
-            node --dns-result-order=ipv4first scripts/exterior48/build-exterior48-pmtiles.mjs \
+            node --dns-result-order=ipv4first scripts/isometric/build-isometric-pmtiles.mjs \
               --assemble --slug "${{ matrix.entry.city }}" --parts ${{ matrix.entry.parts }} \
               --run-id "${{ github.run_id }}" --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
           elif [ "$STYLE" = "sinosphere" ]; then

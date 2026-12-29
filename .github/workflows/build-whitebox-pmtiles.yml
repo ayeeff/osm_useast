@@ -188,8 +188,8 @@ jobs:
         with:
           node-version: "22"
       - name: Install dependencies
-        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf @aws-sdk/client-s3
-      - name: Build whitebox.pmtiles
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Build whitebox.pmtiles (and immediately update existing linked styles for 1-shard cities)
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -197,7 +197,11 @@ jobs:
           UV_THREADPOOL_SIZE: "8"
         run: |
           ARGS="--city ${{ matrix.entry.city }} --concurrency ${{ inputs.concurrency }} --gap ${{ inputs.gap }} --view ${{ inputs.view }} --look ${{ inputs.look }} --sun-el ${{ inputs.sun_el }} --shadow-opacity ${{ inputs.shadow_opacity }} --wall-min-px ${{ inputs.wall_min_px }} --upload"
-          if [ "${{ matrix.entry.shards }}" -gt 1 ]; then ARGS="${ARGS} --parts ${{ matrix.entry.shards }} --part-index ${{ matrix.entry.shard }}"; fi
+          if [ "${{ matrix.entry.shards }}" -gt 1 ]; then
+            ARGS="${ARGS} --parts ${{ matrix.entry.shards }} --part-index ${{ matrix.entry.shard }}"
+          elif [ "${{ inputs.view }}" = "topdown" ] && [ "${{ inputs.rebuild_styles }}" = "true" ]; then
+            ARGS="${ARGS} --rebuild-styles --style-parts 1 --style-seed ${{ inputs.style_seed }} --style-quality ${{ inputs.style_quality }}"
+          fi
           if [ "${{ inputs.force }}" = "true" ]; then ARGS="${ARGS} --force"; fi
           node --dns-result-order=ipv4first scripts/build_whitebox_pmtiles.mjs ${ARGS}
 
@@ -205,7 +209,7 @@ jobs:
     needs: [plan, build]
     if: ${{ needs.plan.outputs.has_merges == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -216,9 +220,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Install merge deps
-        run: npm install --no-save --no-audit --no-fund pmtiles @aws-sdk/client-s3
-      - name: Merge whitebox parts
+      - name: Install merge + style update deps
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf polygon-clipping @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Merge whitebox parts (and immediately update existing linked styles)
         env:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -227,10 +231,13 @@ jobs:
           FORCE_ARG=""
           if [ "${{ inputs.force }}" = "true" ]; then FORCE_ARG="--force"; fi
           node --dns-result-order=ipv4first scripts/merge_whitebox_parts.mjs --city ${{ matrix.entry.city }} --parts ${{ matrix.entry.shards }} --variant ${{ inputs.view }} --upload ${FORCE_ARG}
+          if [ "${{ inputs.view }}" = "topdown" ] && [ "${{ inputs.rebuild_styles }}" = "true" ]; then
+            node --dns-result-order=ipv4first scripts/update-style-pmtiles.mjs --all --slug "${{ matrix.entry.city }}" --parts 1 --seed "${{ inputs.style_seed }}" --quality "${{ inputs.style_quality }}"
+          fi
 
   plan_styles:
-    needs: [plan, build, merge]
-    if: ${{ always() && inputs.view == 'topdown' && inputs.rebuild_styles && needs.plan.outputs.has_rebuilt_cities == 'true' && (needs.build.result == 'success' || needs.build.result == 'skipped') && (needs.merge.result == 'success' || needs.merge.result == 'skipped') }}
+    needs: [plan]
+    if: ${{ inputs.view == 'topdown' && inputs.styles_only && inputs.rebuild_styles && needs.plan.outputs.has_rebuilt_cities == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:

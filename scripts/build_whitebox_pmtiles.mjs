@@ -429,15 +429,19 @@ function cleanCellRgb(groundRaw, coverRaw, MPP) {
   for (let i = 0; i < H; i++) if (coverRaw[i * 3] > 128) cover[i] = 1;
   const water = new Uint8Array(H);
   const land = new Uint8Array(H);
+  const veg = new Uint8Array(H);
   const roof = new Uint8Array(H);
   const roofTone = new Uint8Array(H);
   for (let i = 0; i < H; i++) {
     const o = i * 3, rr = groundRaw[o], gg = groundRaw[o + 1], bb = groundRaw[o + 2];
     if (rr < 75 && bb >= 125 && bb - rr >= 70 && bb - gg >= 25 && gg >= 60) { water[i] = 1; continue; }
     land[i] = 1;
+    if (gg > rr + 12 && gg > bb + 20 && gg > 90) { veg[i] = 1; continue; }
     let best = 255, bd = 1e9;
     for (let t = 0; t < ROOF_TONES.length; t++) { const p = ROOF_TONES[t]; const dd = Math.abs(rr - p[0]) + Math.abs(gg - p[1]) + Math.abs(bb - p[2]); if (dd < bd) { bd = dd; best = t; } }
-    if (bd < ROOF_TOL) { roof[i] = 1; roofTone[i] = best; }
+    // Slate tones (1, 5) are blue-tinted roofs (b-r ~28-36); reject neutral dark-grey asphalt roads (b-r < 14).
+    const isRoadSlate = (best === 1 || best === 5) && (bb - rr < 14 || bd >= 28);
+    if (bd < ROOF_TOL && !isRoadSlate) { roof[i] = 1; roofTone[i] = best; }
   }
   // solid land: erode land by K, keep large / border-connected land cores, dilate back by K+1.
   // Everything not solid (painted boats, ships, piers, crossing lines on water) is treated as water-like
@@ -518,8 +522,27 @@ function cleanCellRgb(groundRaw, coverRaw, MPP) {
     const ux = Math.cos(ang), uy = Math.sin(ang), vx = -uy, vy = ux;
     let u0 = 1e9, u1 = -1e9, v0 = 1e9, v1 = -1e9;
     for (let j = 0; j < n; j++) { const p = comp[j]; const dx = (p % 1024) + 0.5 - mx, dy = Math.floor(p / 1024) + 0.5 - my; const uu = dx * ux + dy * uy, vv = dx * vx + dy * vy; if (uu < u0) u0 = uu; if (uu > u1) u1 = uu; if (vv < v0) v0 = vv; if (vv > v1) v1 = vv; }
+    const obbW = u1 - u0, obbH = v1 - v0, obbArea = obbW * obbH;
+    const minD = Math.min(obbW, obbH), maxD = Math.max(obbW, obbH);
+    const fillRatio = n / Math.max(1, obbArea);
+    const elongPx = maxD / Math.max(0.5, minD);
+    // Reject hollow/sprawling road/rail/path networks, thin strips, and mega-boxes (real large buildings come from Overture).
+    if (fillRatio < 0.50 || minD < 4.5 || elongPx > 5.0 || obbArea > 4000 || maxD > 85) continue;
+    // Never hallucinate an infill box over green parkland or water.
+    let obbTot = 0, obbNonBuilt = 0;
+    const step = Math.max(1, Math.min(2, Math.floor(minD / 3)));
+    for (let uu = u0 + 0.5; uu < u1; uu += step) {
+      for (let vv = v0 + 0.5; vv < v1; vv += step) {
+        const sx = Math.floor(mx + uu * ux + vv * vx), sy = Math.floor(my + uu * uy + vv * vy);
+        if (sx < 0 || sx >= W || sy < 0 || sy >= W) continue;
+        const idx = sy * W + sx;
+        obbTot++;
+        if (veg[idx] || wreg[idx]) obbNonBuilt++;
+      }
+    }
+    if (obbTot > 0 && obbNonBuilt / obbTot > 0.20) continue;
     const corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(([uu, vv]) => [mx + uu * ux + vv * vx, my + uu * uy + vv * vy]);
-    const w = (u1 - u0) * MPP, hh = (v1 - v0) * MPP;
+    const w = obbW * MPP, hh = obbH * MPP;
     const areaM2 = Math.max(4, w * hh);
     const elong = Math.max(w, hh) / Math.max(0.5, Math.min(w, hh));
     const hv = hash2(Math.round(mx * 8), Math.round(my * 8));

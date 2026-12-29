@@ -21,6 +21,7 @@ import { Upload } from "@aws-sdk/lib-storage";
 import { detectExposedSlabs } from "../sinosphere/sinosphere-exterior-svg.mjs";
 import { selectCbdGateSites } from "../sinosphere/sinosphere-paifang-svg.mjs";
 import { selectCbdSkybridges, buildRoofMask, makeCyberpunkSkybridgeSvg, makeRainforestCanopyWalkSvg } from "./cbd-skybridges-svg.mjs";
+import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
@@ -70,20 +71,21 @@ async function downloadR2(s3, key, destPath) {
   return fs.statSync(destPath).size;
 }
 
-async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream") {
+async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream", metadata = undefined) {
   const up = new Upload({
     client: s3,
-    params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType },
+    params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType, ...(metadata ? { Metadata: metadata } : {}) },
     queueSize: 4,
     partSize: 16 * 1024 * 1024,
   });
   await up.done();
 }
 
-async function headExists(s3, key) {
-  try { await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); return true; }
-  catch { return false; }
+async function headOrNull(s3, key) {
+  try { return await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); }
+  catch { return null; }
 }
+async function headExists(s3, key) { return Boolean(await headOrNull(s3, key)); }
 
 class FdSource {
   constructor(p) { this.p = p; this.fd = fs.openSync(p, "r"); }
@@ -546,6 +548,8 @@ async function runAssemble(A) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `art-asm-${A.style}-${A.slug}-`));
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
   const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
+  const wbStamp = extractWhiteboxStamp(await headOrNull(s3, srcKey)) || { version: "", etag: "" };
+  const styleVer = STYLE_VERSIONS[A.style] || `${A.style}-v1`;
   console.log(`[${A.style} assemble] downloading source r2:${BUCKET}/${srcKey}`);
   await downloadR2(s3, srcKey, wbPath);
   const { header: srcH, z15, otherTiles } = await enumerateSourceTiles(wbPath);
@@ -597,7 +601,10 @@ async function runAssemble(A) {
   const meta = {
     name: `${A.slug}-${A.style}`, format: "webp", type: "baselayer",
     minzoom: String(srcH.minZoom), maxzoom: String(srcH.maxZoom),
-    version: `${A.style}-exterior-v1`,
+    version: styleVer,
+    style_version: styleVer,
+    source_whitebox_version: wbStamp.version,
+    source_whitebox_etag: wbStamp.etag,
     description: `${A.slug}-whitebox-topdown re-skinned in ${A.style} palette (from imageschedule2 refs) with Overture building+building_part merging, exposed slab roofing, and CBD arches (seed ${A.seed})`,
   };
   const metaGz = gzipSync(Buffer.from(JSON.stringify(meta)), { level: 9 });
@@ -653,7 +660,11 @@ async function runAssemble(A) {
   }
 
   console.log(`[${A.style} assemble] uploading r2:${BUCKET}/${destKey}...`);
-  await uploadR2File(s3, destKey, outPath);
+  await uploadR2File(s3, destKey, outPath, "application/vnd.pmtiles", {
+    "style-version": styleVer,
+    "source-whitebox-version": wbStamp.version,
+    "source-whitebox-etag": wbStamp.etag,
+  });
   for (const s of shardPaths) {
     try { await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: s.skey })); } catch {}
   }

@@ -12,6 +12,7 @@ import {
   DeleteObjectsCommand,
 } from "@aws-sdk/client-s3";
 import { PmtilesSpoolWriter } from "./lib/pmtiles_v3_spool_writer.mjs";
+import { WHITEBOX_SCHEMA_VERSION, makeWhiteboxVersion } from "./lib/style_versions.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_RELEASE = process.env.OVERTURE_RELEASE || "2026-12-16.0";
@@ -63,15 +64,15 @@ async function downloadR2(s3, key, localPath, force) {
   return localPath;
 }
 
-async function uploadFileR2(s3, filePath, key, contentType) {
+async function uploadFileR2(s3, filePath, key, contentType, metadata = undefined) {
   const stat = fs.statSync(filePath);
   const partSize = 16 * 1024 * 1024;
   if (stat.size <= partSize) {
-    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: fs.readFileSync(filePath), ContentType: contentType }));
+    await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: key, Body: fs.readFileSync(filePath), ContentType: contentType, ...(metadata ? { Metadata: metadata } : {}) }));
     console.log(`UPLOADED R2: ${BUCKET}/${key} (${(stat.size / 1e6).toFixed(1)} MB)`);
     return;
   }
-  const { UploadId } = await s3.send(new CreateMultipartUploadCommand({ Bucket: BUCKET, Key: key, ContentType: contentType }));
+  const { UploadId } = await s3.send(new CreateMultipartUploadCommand({ Bucket: BUCKET, Key: key, ContentType: contentType, ...(metadata ? { Metadata: metadata } : {}) }));
   const totalParts = Math.ceil(stat.size / partSize);
   const fd = fs.openSync(filePath, "r");
   const parts = new Array(totalParts);
@@ -184,12 +185,14 @@ const bounds = [
   (Math.atan(Math.sinh(Math.PI * (1 - (2 * minY) / n15))) * 180) / Math.PI,
 ];
 const center = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
+const wbVersion = makeWhiteboxVersion();
 const outPath = path.join(WORK_DIR, `${CITY}-${VARIANT}.pmtiles`);
 const res = spool.finalize(outPath, {
   tileType: 4, minZoom: 15, maxZoom: 15, bounds, center, centerZoom: 15,
   metadata: {
     name: `${CITY}-${VARIANT}`, format: "webp", type: "baselayer", minzoom: "15", maxzoom: "15",
-    version: EXTERIOR ? "whitebox-topdown-exterior-v2-48c" : (TOPDOWN ? "whitebox-topdown-v2" : "whitebox-v1"),
+    version: EXTERIOR ? "whitebox-topdown-exterior-v2-48c" : (TOPDOWN ? WHITEBOX_SCHEMA_VERSION : "whitebox-v1"),
+    ...(TOPDOWN ? { whitebox_version: wbVersion } : {}),
     view: EXTERIOR || TOPDOWN ? "topdown" : "oblique",
     ...(TOPDOWN || EXTERIOR ? { look: "v2" } : {}),
     description: EXTERIOR
@@ -226,7 +229,8 @@ if (args.upload) {
       } catch (e) { console.log(`WARN prev whitebox snapshot failed: ${e.name || e.message}`); }
     }
   }
-  await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles");
+  const uploadMeta = TOPDOWN ? { "whitebox-version": wbVersion, "whitebox-schema": WHITEBOX_SCHEMA_VERSION } : undefined;
+  await uploadFileR2(s3, outPath, OUT_KEY, "application/vnd.pmtiles", uploadMeta);
   if (!args.keepParts) {
     const keys = Array.from({ length: N }, (_, i) => partKey(i));
     try {

@@ -15,9 +15,9 @@ import { PMTiles, zxyToTileId } from "pmtiles";
 import { S3Client, GetObjectCommand, PutObjectCommand, HeadObjectCommand, CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { FdSource, indexPmtiles, diffWhiteboxCells, writePmtilesV3 } from "./lib/whitebox_diff.mjs";
+import { ALL_STYLES, STYLE_VERSIONS, classifyStyleSync, extractWhiteboxStamp } from "./lib/style_versions.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
-const ALL_STYLES = ["isometric", "sinosphere", "rainforest", "magical", "cyberpunk"];
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function parseArgs(argv) {
@@ -55,16 +55,24 @@ function makeS3() {
   return new S3Client({ region: "auto", endpoint: `https://${id}.r2.cloudflarestorage.com`, forcePathStyle: true, credentials: { accessKeyId: ak, secretAccessKey: sk } });
 }
 
+async function headOrNull(s3, key) {
+  try { return await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); } catch { return null; }
+}
 async function headSize(s3, key) {
-  try { const r = await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); return Number(r.ContentLength || 0); } catch { return 0; }
+  const r = await headOrNull(s3, key);
+  return r ? Number(r.ContentLength || 0) : 0;
 }
 async function downloadR2(s3, key, destPath) {
   const r = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
   await pipeline(r.Body, fs.createWriteStream(destPath));
   return fs.statSync(destPath).size;
 }
-async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream") {
-  const up = new Upload({ client: s3, params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType }, queueSize: 4, partSize: 16 * 1024 * 1024 });
+async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream", metadata = undefined) {
+  const up = new Upload({
+    client: s3,
+    params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType, ...(metadata ? { Metadata: metadata } : {}) },
+    queueSize: 4, partSize: 16 * 1024 * 1024,
+  });
   await up.done();
 }
 
@@ -80,13 +88,21 @@ function builderFor(style) {
 async function runPlan(A) {
   const s3 = makeS3();
   const wanted = A.styles ? A.styles.split(",").map(s => s.trim()).filter(s => ALL_STYLES.includes(s)) : ALL_STYLES;
-  const existingStyles = [];
-  for (const s of wanted) {
-    if ((await headSize(s3, `data/${A.slug}-2d/${A.slug}-${s}.pmtiles`)) > 1000) existingStyles.push(s);
-  }
   const currKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
-  if (existingStyles.length === 0 || (await headSize(s3, currKey)) <= 1000) {
-    const out = { slug: A.slug, existingStyles, totalCells: 0, dirtyCount: 0, cleanCount: 0, isFullFallback: false };
+  const wbHead = await headOrNull(s3, currKey);
+  const existingStyles = [];
+  const skippedInSync = [];
+  if (wbHead) {
+    for (const s of wanted) {
+      const sh = await headOrNull(s3, `data/${A.slug}-2d/${A.slug}-${s}.pmtiles`);
+      if (!sh || Number(sh.ContentLength || 0) <= 1000) continue;
+      const sync = classifyStyleSync(wbHead, sh, s);
+      if (!A.full && sync.state === "IN_SYNC") { skippedInSync.push(s); continue; }
+      existingStyles.push(s);
+    }
+  }
+  if (existingStyles.length === 0 || !wbHead) {
+    const out = { slug: A.slug, existingStyles, skippedInSync, totalCells: 0, dirtyCount: 0, cleanCount: 0, isFullFallback: false };
     console.log(JSON.stringify(out));
     return out;
   }
@@ -150,8 +166,12 @@ async function runAssemble(A) {
   const hasExisting = (await headSize(s3, destKey)) > 1000;
   if (hasExisting) await downloadR2(s3, destKey, existingPath);
 
+  const wbKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
+  const wbHead = await headOrNull(s3, wbKey);
+  const wbStamp = extractWhiteboxStamp(wbHead) || { version: "", etag: "" };
+  const styleVer = STYLE_VERSIONS[A.style] || `${A.style}-v1`;
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
-  await downloadR2(s3, `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`, wbPath);
+  await downloadR2(s3, wbKey, wbPath);
   const wbIdx = await indexPmtiles(wbPath);
   const exIdx = hasExisting ? await indexPmtiles(existingPath) : null;
 
@@ -209,7 +229,10 @@ async function runAssemble(A) {
   const meta = {
     name: `${A.slug}-${A.style}`, format: "webp", type: "baselayer",
     minzoom: String(wbIdx.header.minZoom), maxzoom: String(wbIdx.header.maxZoom),
-    version: `${A.style}-incremental-update`,
+    version: styleVer,
+    style_version: styleVer,
+    source_whitebox_version: wbStamp.version,
+    source_whitebox_etag: wbStamp.etag,
     description: `${A.slug}-${A.style} incrementally updated from ${A.slug}-whitebox-topdown (${updatedTiles} tiles re-rendered, ${entries.length} total)`,
   };
   writePmtilesV3(outPath, wbIdx.header, entries, meta);
@@ -235,7 +258,12 @@ async function runAssemble(A) {
     console.log(`[update assemble ${A.slug}/${A.style}] backed up -> r2:${BUCKET}/${bakKey}`);
   }
 
-  await uploadR2File(s3, destKey, outPath, "application/vnd.pmtiles");
+  const r2Meta = {
+    "style-version": styleVer,
+    "source-whitebox-version": wbStamp.version,
+    "source-whitebox-etag": wbStamp.etag,
+  };
+  await uploadR2File(s3, destKey, outPath, "application/vnd.pmtiles", r2Meta);
   console.log(`[update assemble ${A.slug}/${A.style}] UPLOADED r2:${BUCKET}/${destKey}`);
   for (const skey of shardKeys) await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: skey })).catch(() => {});
   fs.rmSync(tmpDir, { recursive: true, force: true });

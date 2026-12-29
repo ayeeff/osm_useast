@@ -18,6 +18,7 @@ import polygonClipping from "polygon-clipping";
 import { S3Client, GetObjectCommand, HeadObjectCommand, CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { makeExteriorSvg } from "./iso-exterior-svg.mjs";
+import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
@@ -62,20 +63,21 @@ async function downloadR2(s3, key, destPath) {
   return fs.statSync(destPath).size;
 }
 
-async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream") {
+async function uploadR2File(s3, key, filePath, contentType = "application/octet-stream", metadata = undefined) {
   const up = new Upload({
     client: s3,
-    params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType },
+    params: { Bucket: BUCKET, Key: key, Body: fs.createReadStream(filePath), ContentType: contentType, ...(metadata ? { Metadata: metadata } : {}) },
     queueSize: 4,
     partSize: 16 * 1024 * 1024,
   });
   await up.done();
 }
 
-async function headExists(s3, key) {
-  try { await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); return true; }
-  catch { return false; }
+async function headOrNull(s3, key) {
+  try { return await s3.send(new HeadObjectCommand({ Bucket: BUCKET, Key: key })); }
+  catch { return null; }
 }
+async function headExists(s3, key) { return Boolean(await headOrNull(s3, key)); }
 
 class FdSource {
   constructor(p) { this.p = p; this.fd = fs.openSync(p, "r"); }
@@ -563,6 +565,8 @@ async function runAssemble(A) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `iso-asm-${A.slug}-`));
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
   const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
+  const wbStamp = extractWhiteboxStamp(await headOrNull(s3, srcKey)) || { version: "", etag: "" };
+  const styleVer = STYLE_VERSIONS.isometric;
   await downloadR2(s3, srcKey, wbPath);
   const { header: srcH, z15, otherTiles } = await enumerateSourceTiles(wbPath);
 
@@ -610,7 +614,10 @@ async function runAssemble(A) {
   const meta = {
     name: `${A.slug}-isometric`, format: "webp", type: "baselayer",
     minzoom: String(srcH.minZoom), maxzoom: String(srcH.maxZoom),
-    version: "whitebox-topdown-exterior-v3-48c-pitched",
+    version: styleVer,
+    style_version: styleVer,
+    source_whitebox_version: wbStamp.version,
+    source_whitebox_etag: wbStamp.etag,
     description: `${A.slug}-whitebox-topdown re-skinned in isometric.nyc 48-color SVG palette with isometric pitched roofs (ridges, shingle seams, dormers, chimneys) on non-skyscrapers (<35m) and flat parapet/penthouse roofs on tall towers (seed ${A.seed})`,
   };
   const metaGz = gzipSync(Buffer.from(JSON.stringify(meta)), { level: 9 });
@@ -669,7 +676,11 @@ async function runAssemble(A) {
   }
 
   console.log(`[assemble] uploading r2:${BUCKET}/${destKey}...`);
-  await uploadR2File(s3, destKey, outPath);
+  await uploadR2File(s3, destKey, outPath, "application/vnd.pmtiles", {
+    "style-version": styleVer,
+    "source-whitebox-version": wbStamp.version,
+    "source-whitebox-etag": wbStamp.etag,
+  });
   console.log(`[assemble] uploaded r2:${BUCKET}/${destKey}`);
 
   for (const s of shardPaths) {

@@ -317,3 +317,11 @@ and Update are split:
   `backups/pmtiles/<YYYYMMDD>/`, verifies PMTiles v3, and uploads. Falls back
   to all cells automatically if no `prev` snapshot exists or
   `full_style_update=true`.
+- **Version Sync (`scripts/lib/style_versions.mjs` +
+  `scripts/check-style-sync.mjs`)** â€” stamps `whitebox-version` on whitebox
+  uploads and `source-whitebox-version`, `source-whitebox-etag`, and
+  `style-version` on style uploads (both R2 custom metadata and PMTiles v3 JSON
+  metadata) without changing filenames. Run
+  `node scripts/check-style-sync.mjs [--cities a,b] [--json]` to classify every
+  `(city, style)` as `IN_SYNC`, `NEEDS_UPDATE`, `NEEDS_BUILD`, or `NO_WHITEBOX`
+  via `HeadObject` in seconds.

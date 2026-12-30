@@ -454,16 +454,27 @@ async function runWorker(A) {
     const paintedMask = new Uint8Array(1024 * 1024);
     gradeBaseGround(base, "sinosphere");
     if (feats.length > 0) {
-      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
+      // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
+      // (dense cells such as Bogota can exceed it in one document). Chunks are composited in the
+      // original height-sorted order, so the rendered result matches a single document.
+      const MAX_SVG_ELEMS = 250000;
+      const bldChunkParts = [];
+      let curParts = [], curElems = 0;
       for (const f of feats) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
         const theme = neighIdx ? getNeighborhoodTheme("sinosphere", neighIdx.lookup(lon, lat)) : null;
-        svgParts.push(stripSvg(makeSinosphereExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
+        const one = stripSvg(makeSinosphereExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
           w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme, use: f.use,
-        })));
+        }));
+        const elems = (one.match(/</g) || []).length;
+        if (curParts.length && curElems + elems > MAX_SVG_ELEMS) { bldChunkParts.push(curParts); curParts = []; curElems = 0; }
+        curParts.push(one); curElems += elems;
       }
-      svgParts.push("</svg>");
-      await compositeSvg(base, paintedMask, svgParts.join(""), 0, 0, 1024, 1024, true);
+      if (curParts.length) bldChunkParts.push(curParts);
+      const SVG_OPEN = '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">';
+      for (const parts of bldChunkParts) {
+        await compositeSvg(base, paintedMask, SVG_OPEN + parts.join("") + "</svg>", 0, 0, 1024, 1024, true);
+      }
     }
 
     // Exposed flat-grey whitebox structures -> Chinese pagoda roofs

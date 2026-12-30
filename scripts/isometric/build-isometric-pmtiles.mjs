@@ -515,26 +515,37 @@ async function runWorker(A) {
     if (feats.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
     } else {
-      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
+      // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
+      // (dense cells such as Bogota can exceed it in one document). Chunks are composited in the
+      // original height-sorted order, so the rendered result matches a single document.
+      const MAX_SVG_ELEMS = 250000;
+      const bldChunkParts = [];
+      let curParts = [], curElems = 0;
       for (const f of feats) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
         const theme = neighIdx ? getNeighborhoodTheme("isometric", neighIdx.lookup(lon, lat)) : null;
-        svgParts.push(stripSvg(makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
+        const one = stripSvg(makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
           w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme, use: f.use,
-        })));
+        }));
+        const elems = (one.match(/</g) || []).length;
+        if (curParts.length && curElems + elems > MAX_SVG_ELEMS) { bldChunkParts.push(curParts); curParts = []; curElems = 0; }
+        curParts.push(one); curElems += elems;
       }
-      svgParts.push("</svg>");
-      const bldSvgBuf = Buffer.from(svgParts.join(""));
+      if (curParts.length) bldChunkParts.push(curParts);
+      const SVG_OPEN = '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">';
+      const bldSvgBufs = bldChunkParts.map((parts) => Buffer.from(SVG_OPEN + parts.join("") + "</svg>"));
       // Rasterize buildings to build paintedMask so parkland voxel trees only grow on open green ground
-      const { data: bldRgba } = await sharp(bldSvgBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
       const paintedMask = new Uint8Array(1024 * 1024);
-      for (let i = 0; i < 1024 * 1024; i++) if (bldRgba[i * 4 + 3] > 24) paintedMask[i] = 1;
+      for (const buf of bldSvgBufs) {
+        const { data: bldRgba } = await sharp(buf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        for (let i = 0; i < 1024 * 1024; i++) if (bldRgba[i * 4 + 3] > 24) paintedMask[i] = 1;
+      }
       const cellSeed = (Math.imul(x14, 73856093) ^ Math.imul(y14, 19349663) ^ A.seed) >>> 0;
       const parkTreeSvg = makeParklandVoxelTreesSvg(base, paintedMask, 1024, 1024, cellSeed);
       gradeBaseGround(base, "isometric");
       const layers = [];
       if (parkTreeSvg) layers.push({ input: Buffer.from(parkTreeSvg) });
-      layers.push({ input: bldSvgBuf });
+      for (const buf of bldSvgBufs) layers.push({ input: buf });
       try {
         const tt = await pmT.getZxy(14, x14, y14);
         if (tt) {

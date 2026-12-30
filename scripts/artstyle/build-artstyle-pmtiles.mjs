@@ -25,6 +25,8 @@ import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs"
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
+import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
+import { buildStyleRoadMotifsSvg } from "../lib/style_road_motifs_svg.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
@@ -443,6 +445,8 @@ async function runWorker(A) {
     feats.sort((a, b) => a.hgt - b.hgt);
 
     const paintedMask = new Uint8Array(1024 * 1024);
+    // Color-grade base ground/parks/water to match the style's atmosphere before compositing buildings
+    gradeBaseGround(base, A.style);
     if (feats.length > 0) {
       const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
       for (const f of feats) {
@@ -467,12 +471,16 @@ async function runWorker(A) {
       await compositeSvg(base, paintedMask, slabParts.join(""), 0, 0, 1024, 1024, false);
     }
 
-    if (feats.filter(f => f.hgt >= 40).length >= 10) {
-      try {
-        const tt = await pmT.getZxy(14, x14, y14);
-        if (tt) {
-          const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
-          const gates = selectCbdGateSites(vtT.layers.segment, feats);
+    // Style-specific road & streetscape motifs across ALL roads + CBD-only landmark gates
+    try {
+      const tt = await pmT.getZxy(14, x14, y14);
+      if (tt) {
+        const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
+        const segLayer = vtT.layers.segment;
+        const motifSvg = buildStyleRoadMotifsSvg(A.style, segLayer, feats);
+        if (motifSvg) await compositeSvg(base, paintedMask, motifSvg, 0, 0, 1024, 1024, false);
+        if (feats.filter(f => f.hgt >= 40).length >= 10) {
+          const gates = selectCbdGateSites(segLayer, feats);
           for (const g of gates) {
             const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
             const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
@@ -483,8 +491,8 @@ async function runWorker(A) {
             totalGates++;
           }
         }
-      } catch (e) { console.log("  cbd gate error", x14, y14, e.message); }
-    }
+      }
+    } catch (e) { console.log("  road motifs/gate error", x14, y14, e.message); }
 
     // Elevated building-to-building CBD skybridges (cyberpunk) & treetop canopy walks (rainforest)
     // Strictly clipped against roofMask so bridges NEVER overlap the top of any building.

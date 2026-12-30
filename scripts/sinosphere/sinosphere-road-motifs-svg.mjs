@@ -179,6 +179,18 @@ export function buildSinosphereRoadMotifsSvg(segLayer, feats, opts = {}) {
     }
   }
 
+  // Layer 2b: Weeping willow / jade cypress trees along major boulevards (matching out_4x4_sinosphere_post.png)
+  for (let i = 0; i < lampPairs.length; i += 2) {
+    const lp = lampPairs[i];
+    const half = lp.span * 0.62;
+    const tx = lp.x + lp.px * (i % 4 === 0 ? 1 : -1) * half;
+    const ty = lp.y + lp.py * (i % 4 === 0 ? 1 : -1) * half;
+    if (tx < 8 || tx > 1016 || ty < 8 || ty > 1016 || hitsAnyBuilding(tx, ty, feats)) continue;
+    out.push('<circle cx="' + f1(tx + 1.0) + '" cy="' + f1(ty + 1.3) + '" r="3.6" fill="' + M.ink + '" fill-opacity="0.28"/>');
+    out.push('<circle cx="' + f1(tx) + '" cy="' + f1(ty) + '" r="3.6" fill="#6b9648" stroke="' + M.ink + '" stroke-opacity="0.45" stroke-width="0.45"/>');
+    out.push('<circle cx="' + f1(tx - 1.0) + '" cy="' + f1(ty - 1.0) + '" r="1.7" fill="#a8c962" fill-opacity="0.88"/>');
+  }
+
   // Layer 3: Street-crossing Red Lantern Garlands (红灯笼串)
   for (const g of garlands) {
     const half = g.span * 0.56;

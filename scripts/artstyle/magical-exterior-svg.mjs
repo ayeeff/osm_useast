@@ -129,7 +129,8 @@ export function makeExteriorSvg(seed, spec) {
   const base = use === "sporting" ? pick([M.cream, M.parchment, M.stone], rnd)
     : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS, rnd);
   const rRoll = rnd();
-  const isCopper = use === "commercial" ? (rRoll < 0.72) : rStyle === "dome" ? true : (hpx >= 22 && rRoll < 0.45) || rRoll < 0.22;
+  // Restrict verdigris-copper domes to true landmarks / large civic buildings so domes feel regal, not noisy
+  const isCopper = use === "commercial" ? (areaPx >= 360 && rRoll < 0.38) : rStyle === "dome" ? (areaPx >= 320 && rRoll < 0.32) : (hpx >= 24 && areaPx >= 360 && rRoll < 0.25);
   const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : (isCopper ? pick(ROOF_COPPER, rnd) : rRoll < 0.65 ? pick(ROOF_TERRA, rnd) : pick(ROOF_SLATE, rnd));
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
@@ -210,7 +211,7 @@ export function makeExteriorSvg(seed, spec) {
   } else if (use === "retail" && minDim >= 8 && areaPx >= 90) {
     roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + M.parchment + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="0.9"/>');
     drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, M.cream, M.copperLit, M.ink);
-  } else if (isCopper && minDim >= 11 && areaPx >= 180 && rnd() < (use === "commercial" || rStyle === "dome" ? 0.78 : 0.50)) {
+  } else if (isCopper && minDim >= 15 && areaPx >= 340 && rnd() < 0.65) {
     // Oxidized verdigris-copper rotunda dome (like studioghibli_ref_master.jpg!)
     roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + M.parchment + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="0.9"/>');
     const dr = clamp(minDim * 0.36, 4.5, 12.5);

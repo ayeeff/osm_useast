@@ -7,11 +7,11 @@ export const WHITEBOX_SCHEMA_VERSION = "whitebox-topdown-v3";
 // Bump a style's version whenever its SVG exterior generator or structural look changes
 // to signal that existing archives need a full build (build-<style>-pmtiles.mjs).
 export const STYLE_VERSIONS = {
-  isometric: "isometric-v7",
-  sinosphere: "sinosphere-v7",
-  rainforest: "rainforest-v4",
-  magical: "magical-v4",
-  cyberpunk: "cyberpunk-v4",
+  isometric: "isometric-v8",
+  sinosphere: "sinosphere-v8",
+  rainforest: "rainforest-v5",
+  magical: "magical-v5",
+  cyberpunk: "cyberpunk-v5",
 };
 
 export const ALL_STYLES = Object.keys(STYLE_VERSIONS);

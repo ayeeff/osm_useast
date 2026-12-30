@@ -258,8 +258,8 @@ export function makeExteriorSvg(seed, spec) {
   const theme = spec.theme || null;
   const masonry = cls !== "dark";
   const base = use === "sporting" ? pick([B.limestone2, B.light, B.cream2], rnd)
-    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
-  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS[cls], rnd);
+    : (theme?.walls && rnd() < 0.78) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const roofCol = (theme?.roofs && rnd() < 0.78) ? pick(theme.roofs, rnd) : pick(ROOF_SETS[cls], rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [];

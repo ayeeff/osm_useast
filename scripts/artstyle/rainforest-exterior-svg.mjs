@@ -165,8 +165,9 @@ export function makeExteriorSvg(seed, spec) {
     roofOut.push('<path d="M' + f1(rcX - (horiz ? hl : 0)) + "," + f1(rcY - (horiz ? 0 : hl)) + "L" + f1(rcX + (horiz ? hl : 0)) + "," + f1(rcY + (horiz ? 0 : hl)) + '" stroke="' + R.honey + '" stroke-width="1.3" stroke-linecap="round"/>');
   }
 
-  const solarProb = use === "commercial" ? 0.88 : use === "retail" ? 0.0 : rStyle === "solar" ? 0.85 : rStyle === "canopy" ? 0.15 : 0.40;
-  const hasSolar = minDim >= 8 && areaPx >= 110 && rnd() < solarProb;
+  // Reserve solar arrays mainly for commercial & solar districts; residential gets lush overhanging jungle canopies
+  const solarProb = use === "commercial" ? 0.80 : use === "retail" ? 0.0 : rStyle === "solar" ? 0.72 : 0.14;
+  const hasSolar = minDim >= 9 && areaPx >= 130 && rnd() < solarProb;
   if (hasSolar) {
     // Deep-blue solar panel array with crisp pale grid lines (like rainforest_ref.jpg!)
     const sw2 = clamp(rw * 0.44, 4, 16), sh2 = clamp(rh * 0.40, 3.5, 13);
@@ -175,17 +176,17 @@ export function makeExteriorSvg(seed, spec) {
     roofOut.push('<path d="M' + f1(sx + sw2 / 2) + "," + f1(sy) + "L" + f1(sx + sw2 / 2) + "," + f1(sy + sh2) + "M" + f1(sx) + "," + f1(sy + sh2 / 2) + "L" + f1(sx + sw2) + "," + f1(sy + sh2 / 2) + '" stroke="' + R.glassPale + '" stroke-opacity="0.7" stroke-width="0.45"/>');
   }
 
-  // Clustered rounded tropical rooftop trees & foliage
-  const nTrees = use === "retail" ? 1 : clamp(Math.floor(areaPx / 120) + 1, 1, 7);
+  // Clustered rounded tropical rooftop trees & overflowing foliage canopies
+  const nTrees = use === "retail" ? 1 : clamp(Math.floor(areaPx / 85) + 2, 2, 9);
   for (let k = 0; k < nTrees; k++) {
     for (let t = 0; t < 5; t++) {
-      const tx = rx0 + rw * 0.16 + rnd() * rw * 0.68;
-      const ty = ry0 + rh * 0.16 + rnd() * rh * 0.68;
+      const tx = rx0 + rw * 0.12 + rnd() * rw * 0.76;
+      const ty = ry0 + rh * 0.12 + rnd() * rh * 0.76;
       if (!pointInRings(insetRings, tx, ty)) continue;
-      if (hasSolar && Math.abs(tx - rcX) < rw * 0.20 && Math.abs(ty - rcY) < rh * 0.20) continue;
-      const tr = clamp(minDim * (0.11 + rnd() * 0.08), 1.6, 4.4);
+      if (hasSolar && Math.abs(tx - rcX) < rw * 0.22 && Math.abs(ty - rcY) < rh * 0.22) continue;
+      const tr = clamp(minDim * (0.14 + rnd() * 0.10), 1.9, 5.2);
       roofOut.push('<circle cx="' + f1(tx) + '" cy="' + f1(ty) + '" r="' + f1(tr) + '" fill="' + pick(LEAF_SET, rnd) + '" stroke="' + R.ink + '" stroke-opacity="0.45" stroke-width="0.45"/>');
-      roofOut.push('<circle cx="' + f1(tx - tr * 0.25) + '" cy="' + f1(ty - tr * 0.25) + '" r="' + f1(tr * 0.42) + '" fill="' + R.leafLime + '"/>');
+      roofOut.push('<circle cx="' + f1(tx - tr * 0.25) + '" cy="' + f1(ty - tr * 0.25) + '" r="' + f1(tr * 0.44) + '" fill="' + R.leafLime + '"/>');
       break;
     }
   }

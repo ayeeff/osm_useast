@@ -23,9 +23,12 @@ import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs"
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
+import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
+import { buildStyleRoadMotifsSvg } from "../lib/style_road_motifs_svg.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
+const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/transportation.pmtiles";
 
 function parseArgs(argv) {
   const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, concurrency: 4, cellsFile: "", shardKey: "" };
@@ -278,6 +281,7 @@ async function runWorker(A) {
   const wbSrc = new FdSource(wbPath);
   const pmWB = new PMTiles(wbSrc);
   const pmB = new PMTiles(new HttpsSource(OVERTURE_URL));
+  const pmT = new PMTiles(new HttpsSource(OVERTURE_TRANS_URL));
   const neighIdx = await loadNeighborhoodIndex(s3, BUCKET, A.slug);
   const ovCache = new LruMap(36);
   const getLayer = (cx, cy) => {
@@ -527,9 +531,18 @@ async function runWorker(A) {
       for (let i = 0; i < 1024 * 1024; i++) if (bldRgba[i * 4 + 3] > 24) paintedMask[i] = 1;
       const cellSeed = (Math.imul(x14, 73856093) ^ Math.imul(y14, 19349663) ^ A.seed) >>> 0;
       const parkTreeSvg = makeParklandVoxelTreesSvg(base, paintedMask, 1024, 1024, cellSeed);
+      gradeBaseGround(base, "isometric");
       const layers = [];
       if (parkTreeSvg) layers.push({ input: Buffer.from(parkTreeSvg) });
       layers.push({ input: bldSvgBuf });
+      try {
+        const tt = await pmT.getZxy(14, x14, y14);
+        if (tt) {
+          const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
+          const motifSvg = buildStyleRoadMotifsSvg("isometric", vtT.layers.segment, feats);
+          if (motifSvg) layers.push({ input: Buffer.from(motifSvg) });
+        }
+      } catch {}
       const compBase = await sharp(base, { raw: { width: 1024, height: 1024, channels: 3 } })
         .composite(layers)
         .removeAlpha()

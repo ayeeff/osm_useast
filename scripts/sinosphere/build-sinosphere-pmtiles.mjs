@@ -29,6 +29,7 @@ import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs"
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
+import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
@@ -451,6 +452,7 @@ async function runWorker(A) {
     feats.sort((a, b) => a.hgt - b.hgt);
 
     const paintedMask = new Uint8Array(1024 * 1024);
+    gradeBaseGround(base, "sinosphere");
     if (feats.length > 0) {
       const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
       for (const f of feats) {

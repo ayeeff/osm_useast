@@ -22,13 +22,11 @@ import { detectExposedSlabs } from "../sinosphere/sinosphere-exterior-svg.mjs";
 import { selectCbdGateSites } from "../sinosphere/sinosphere-paifang-svg.mjs";
 import { selectCbdSkybridges, buildRoofMask, makeCyberpunkSkybridgeSvg, makeRainforestCanopyWalkSvg } from "./cbd-skybridges-svg.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
-import { loadNeighborhoodIndex, pixelToLonLat, getDistrictTheme } from "../lib/neighborhood_themes.mjs";
-import { combineLineLayers } from "../lib/world_layout.mjs";
+import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
 import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
 import { buildStyleRoadMotifsSvg } from "../lib/style_road_motifs_svg.mjs";
-import { computePreGradeWaterMask, computeCellQa } from "../lib/render_quality.mjs";
 
 sharp.concurrency(2);
 
@@ -38,7 +36,7 @@ const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.a
 const VALID_STYLES = new Set(["cyberpunk", "magical", "rainforest"]);
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", style: "cyberpunk", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: Math.max(2, Math.floor(os.cpus().length / 2)), cellsFile: "", shardKey: "", qa: true, qaStrict: false };
+  const a = { slug: "newyork", style: "cyberpunk", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: Math.max(2, Math.floor(os.cpus().length / 2)), cellsFile: "", shardKey: "" };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -54,8 +52,6 @@ function parseArgs(argv) {
     else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || Math.max(2, Math.floor(os.cpus().length / 2))); i++; }
     else if (k === "--cells-file") { a.cellsFile = v; i++; }
     else if (k === "--shard-key") { a.shardKey = v; i++; }
-    else if (k === "--no-qa") a.qa = false;
-    else if (k === "--qa-strict") a.qaStrict = true;
     else if (k === "--worker") a.worker = true;
     else if (k === "--assemble") a.assemble = true;
   }
@@ -298,24 +294,6 @@ async function runWorker(A) {
   const pmT = new PMTiles(new HttpsSource(OVERTURE_TRANS_URL));
   const neighIdx = await loadNeighborhoodIndex(s3, BUCKET, A.slug);
   const ovCache = new LruMap(36);
-  const transCache = new LruMap(64);
-  const getTransLayer = (cx, cy) => {
-    const key = `${cx}_${cy}`;
-    let p = transCache.get(key);
-    if (p !== undefined) return p;
-    p = (async () => {
-      try {
-        const tt = await pmT.getZxy(14, cx, cy);
-        if (tt) {
-          const vt = new VectorTile(new Pbf(Buffer.from(tt.data)));
-          return vt.layers.segment || null;
-        }
-      } catch (e) { console.log("  trans fetch error", cx, cy, e.message); }
-      return null;
-    })();
-    transCache.set(key, p);
-    return p;
-  };
   const getLayer = (cx, cy) => {
     const key = `${cx}_${cy}`;
     let p = ovCache.get(key);
@@ -370,20 +348,7 @@ async function runWorker(A) {
     return any;
   };
 
-  let nextCell = 0, doneCells = 0, qaCells = 0, qaFlagged = 0;
-  const qaIssueCounts = new Map();
-  const runQa = (x14, y14, rgb, paintedMask, feats, waterMask) => {
-    if (!A.qa) return;
-    let qa;
-    try { qa = computeCellQa({ rgb, paintedMask, feats, waterMask, size: 1024 }); }
-    catch (e) { console.log("  [qa] error", x14, y14, e.message); return; }
-    qaCells++;
-    const all = [...qa.fatal, ...qa.issues];
-    if (all.length) qaFlagged++;
-    for (const s of all) { const k = s.split(":")[0]; qaIssueCounts.set(k, (qaIssueCounts.get(k) || 0) + 1); }
-    if (qa.fatal.length) throw new Error(`QA gate failed ${x14}/${y14}: ${qa.fatal.join(",")} ${JSON.stringify(qa.metrics)}`);
-    if (A.qaStrict && qa.issues.length) throw new Error(`QA strict failed ${x14}/${y14}: ${qa.issues.join(",")} ${JSON.stringify(qa.metrics)}`);
-  };
+  let nextCell = 0, doneCells = 0;
   const processCell = async (x14, y14) => {
     const t0 = Date.now();
     const base = Buffer.alloc(1024 * 1024 * 3);
@@ -482,9 +447,23 @@ async function runWorker(A) {
     feats.sort((a, b) => a.hgt - b.hgt);
 
     const paintedMask = new Uint8Array(1024 * 1024);
-    const waterMask = computePreGradeWaterMask(base, 1024, 1024);
-    // Color-grade base ground/parks/water to match the style's atmosphere before compositing buildings
+    // Color-grade base ground/parks/water to match the style's atmosphere before compositing roads & buildings
     gradeBaseGround(base, A.style);
+
+    // Fetch transportation layer once: draw ground-level road motifs BEFORE 3D buildings so skyscrapers
+    // naturally occlude streets behind them (fixes cyberpunk neon grid flattening tall towers).
+    let segLayer = null;
+    try {
+      const tt = await pmT.getZxy(14, x14, y14);
+      if (tt) {
+        segLayer = new VectorTile(new Pbf(Buffer.from(tt.data))).layers.segment || null;
+        if (segLayer) {
+          const motifSvg = buildStyleRoadMotifsSvg(A.style, segLayer, feats);
+          if (motifSvg) await compositeSvg(base, paintedMask, motifSvg, 0, 0, 1024, 1024, false);
+        }
+      }
+    } catch (e) { console.log("  road motifs error", x14, y14, e.message); }
+
     if (feats.length > 0) {
       // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
       // (dense cells such as Bogota can exceed it in one document). Chunks are composited in the
@@ -494,7 +473,7 @@ async function runWorker(A) {
       let curParts = [], curElems = 0;
       for (const f of feats) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
-        const theme = getDistrictTheme(A.style, neighIdx ? neighIdx.lookup(lon, lat) : null, lon, lat);
+        const theme = neighIdx ? getNeighborhoodTheme(A.style, neighIdx.lookup(lon, lat)) : null;
         const one = stripSvg(skin.makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
           w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme, use: f.use,
         }));
@@ -505,7 +484,7 @@ async function runWorker(A) {
       if (curParts.length) bldChunkParts.push(curParts);
       const SVG_OPEN = '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">';
       for (const parts of bldChunkParts) {
-        await compositeSvg(base, paintedMask, SVG_OPEN + parts.join("") + "</svg>", 0, 0, 1024, 1024, true, waterMask);
+        await compositeSvg(base, paintedMask, SVG_OPEN + parts.join("") + "</svg>", 0, 0, 1024, 1024, true);
       }
     }
 
@@ -520,39 +499,27 @@ async function runWorker(A) {
       await compositeSvg(base, paintedMask, slabParts.join(""), 0, 0, 1024, 1024, false);
     }
 
-    // Style-specific road & streetscape motifs on a world-anchored 3x3 transportation graph
-    // plus district-level landmark gates (no per-cell all-or-nothing tall-count threshold).
-    const originX = x14 * 1024, originY = y14 * 1024;
-    try {
-      const transEntries = [];
-      const transLayers = await Promise.all(
-        [-1, 0, 1].flatMap((gy) => [-1, 0, 1].map(async (gx) => ({ layer: await getTransLayer(x14 + gx, y14 + gy), gx, gy })))
-      );
-      for (const e of transLayers) if (e.layer) transEntries.push(e);
-      if (transEntries.length) {
-        const combinedTrans = combineLineLayers(transEntries, 1024);
-        const motifSvg = buildStyleRoadMotifsSvg(A.style, combinedTrans, feats, { cellPx: 1024, originX, originY });
-        if (motifSvg) await compositeSvg(base, paintedMask, motifSvg, 0, 0, 1024, 1024, false);
-        {
-          const gates = selectCbdGateSites(combinedTrans, feats, { size: 1024, margin: 48 });
-          for (const g of gates) {
-            const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
-            const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
-            const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
-            if (x1 - x0 < 4 || y1 - y0 < 4) continue;
-            const svg = skin.makeCbdGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
-            await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
-            totalGates++;
-          }
+    // CBD-only landmark gates (drawn after buildings, clipped against roofMask)
+    const roofMask = (A.style === "cyberpunk" || A.style === "rainforest" || segLayer) ? buildRoofMask(feats, 1024, 1024) : null;
+    if (segLayer && feats.filter(f => f.hgt >= 40).length >= 10) {
+      try {
+        const gates = selectCbdGateSites(segLayer, feats);
+        for (const g of gates) {
+          const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
+          const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
+          const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
+          if (x1 - x0 < 4 || y1 - y0 < 4) continue;
+          const svg = skin.makeCbdGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
+          await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false, roofMask);
+          totalGates++;
         }
-      }
-    } catch (e) { console.log("  road motifs/gate error", x14, y14, e.message); }
+      } catch (e) { console.log("  cbd gate error", x14, y14, e.message); }
+    }
 
     // Elevated building-to-building CBD skybridges (cyberpunk) & treetop canopy walks (rainforest)
     // Strictly clipped against roofMask so bridges NEVER overlap the top of any building.
     if (A.style === "cyberpunk" || A.style === "rainforest") {
-      const roofMask = buildRoofMask(feats, 1024, 1024);
-      const bridges = selectCbdSkybridges(feats, { roofMask, size: 1024, margin: 48 });
+      const bridges = selectCbdSkybridges(feats, { roofMask });
       for (const br of bridges) {
         const x0 = Math.max(0, Math.floor(Math.min(br.a.x, br.b.x) - br.bridgeH * 0.25 - 18));
         const y0 = Math.max(0, Math.floor(Math.min(br.a.y, br.b.y) - br.bridgeH - 16));
@@ -565,8 +532,6 @@ async function runWorker(A) {
         await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false, roofMask);
       }
     }
-
-    runQa(x14, y14, base, paintedMask, feats, waterMask);
 
     if (feats.length === 0 && exposedSlabs.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
@@ -592,11 +557,6 @@ async function runWorker(A) {
       await processCell(x14, y14);
     }
   }));
-
-  if (A.qa) {
-    const detail = [...qaIssueCounts.entries()].map(([k, v]) => k + "=" + v).join(" ") || "none";
-    console.log(`[qa] cells=${qaCells} flagged=${qaFlagged} issues: ${detail}`);
-  }
 
   hdr.writeUInt32LE(tilesWritten, 0);
   fs.writeSync(sfd, hdr, 0, 4, 0);

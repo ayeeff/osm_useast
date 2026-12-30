@@ -63,11 +63,9 @@ export function makeExteriorSvg(seed, spec) {
   const theme = spec.theme || null;
   const rStyle = theme?.roofStyle || "";
   const cls = use === "commercial" ? "tower" : use === "sporting" ? "metal" : hpx >= 20 ? "tower" : rnd() < 0.65 ? "mid" : "metal";
-  // Strict district palette when a theme is supplied (renderer always supplies
-  // one, including a spatial fallback for cities with empty neighborhoods).
-  const base = theme?.walls ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
-  const roofCol = theme?.roofs ? pick(theme.roofs, rnd) : pick(ROOF_SETS, rnd);
-  const accent = theme?.neon ? pick(theme.neon, rnd) : pick(NEON, rnd);
+  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS, rnd);
+  const accent = (theme?.neon && rnd() < 0.85) ? theme.neon[0] : pick(NEON, rnd);
   const accent2 = theme?.neon ? pick(theme.neon, rnd) : pick(NEON, rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), neonFill = new Map(), baseFill = new Map();
@@ -84,8 +82,9 @@ export function makeExteriorSvg(seed, spec) {
       const nx = ori > 0 ? ey / el : -ey / el;
       const ny = ori > 0 ? -ex / el : ex / el;
       if ((nx * vx + ny * vy) / vl <= 0.03) continue;
-      const lit = clamp(0.26 + 0.74 * (nx * SUN.x + ny * SUN.y), 0, 1);
-      const wallCol = mix(shade(base, 0.68), mix(base, C.silver, 0.22), lit);
+      const lit = clamp(0.22 + 0.78 * (nx * SUN.x + ny * SUN.y), 0, 1);
+      // Strong sunlit-vs-shadow metallic facade contrast so 3D tower volumes pop against dark streets
+      const wallCol = mix(shade(base, 0.70), mix(base, C.pale, 0.44), lit);
       const quad = [pa, pb, { x: pb.x + rdx, y: pb.y + rdy }, { x: pa.x + rdx, y: pa.y + rdy }];
       wallQuads.push(quad);
       addPoly(wallFill, wallCol, quad);
@@ -100,7 +99,7 @@ export function makeExteriorSvg(seed, spec) {
       const rowSpan = (1 - cbFrac) / nFloors;
       const fpx = hpx * rowSpan;
 
-      addPoly(corniceFill, mix(base, C.silver, 0.25), eQuad(0, el, 1 - cbFrac, 1));
+      addPoly(corniceFill, mix(base, C.pale, 0.42), eQuad(0, el, 1 - cbFrac, 1));
       addPoly(baseFill, C.ink, eQuad(0, el, 0, Math.max(1 / hpx, 0.025)));
 
       // Vertical neon edge pipe on tall towers
@@ -157,8 +156,9 @@ export function makeExteriorSvg(seed, spec) {
   if (use === "sporting") {
     drawSportingGrandstandSvg(roofOut, roofRings, rcX, rcY, rw, rh, hpx, "cyberpunk", rnd);
   } else {
-  roofOut.push('<path d="' + roofD + '" fill="' + roofCol + '" fill-rule="evenodd"/>');
-  roofOut.push('<path d="' + innerD + '" fill="' + shade(roofCol, 0.78) + '" fill-rule="evenodd" stroke="' + mix(roofCol, C.silver, 0.35) + '" stroke-width="0.7"/>');
+  const roofLit = mix(roofCol, C.slate2, 0.30);
+  roofOut.push('<path d="' + roofD + '" fill="' + roofLit + '" fill-rule="evenodd"/>');
+  roofOut.push('<path d="' + innerD + '" fill="' + shade(roofLit, 0.78) + '" fill-rule="evenodd" stroke="' + mix(roofLit, C.pale, 0.45) + '" stroke-width="0.8"/>');
 
   if (use === "retail") {
     drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, accent, C.deepTeal, C.ink);
@@ -200,7 +200,7 @@ export function makeExteriorSvg(seed, spec) {
     '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">' +
     under.join("") + mapPaths(wallFill) + mapPaths(winFill) + mapPaths(neonFill) +
     mapPaths(corniceFill) + mapPaths(baseFill, ' fill-opacity="0.75"') +
-    '<path d="' + lines.join("") + '" fill="none" stroke="' + mix(base, C.neonCyan, 0.35) + '" stroke-opacity="0.45" stroke-width="0.7"/>' +
+    '<path d="' + lines.join("") + '" fill="none" stroke="' + mix(base, C.neonCyan, 0.55) + '" stroke-opacity="0.72" stroke-width="0.9"/>' +
     roofOut.join("") + "</svg>"
   );
 }

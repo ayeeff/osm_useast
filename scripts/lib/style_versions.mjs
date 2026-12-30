@@ -11,7 +11,7 @@ export const STYLE_VERSIONS = {
   sinosphere: "sinosphere-v9",
   rainforest: "rainforest-v6",
   magical: "magical-v6",
-  cyberpunk: "cyberpunk-v6",
+  cyberpunk: "cyberpunk-v7",
 };
 
 export const ALL_STYLES = Object.keys(STYLE_VERSIONS);

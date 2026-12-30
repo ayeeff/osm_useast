@@ -147,14 +147,16 @@ async function recompressOne(s3, slug, target, A) {
     }
 
     for (const r of results) spool.add(r.z, r.x, r.y, r.out);
+    let minZ = 99, maxZ = 0;
+    for (const t of tiles) { if (t.z < minZ) minZ = t.z; if (t.z > maxZ) maxZ = t.z; }
     const res = spool.finalize(outPath, {
       tileType: 4,
-      minZoom: h.minZoom,
-      maxZoom: h.maxZoom,
+      minZoom: minZ,
+      maxZoom: maxZ,
       bounds: [h.minLon, h.minLat, h.maxLon, h.maxLat],
       center: [h.centerLon, h.centerLat],
-      centerZoom: h.centerZoom || 15,
-      metadata: { ...jsonMeta, recompress_profile: profile },
+      centerZoom: h.centerZoom || maxZ,
+      metadata: { ...jsonMeta, minzoom: String(minZ), maxzoom: String(maxZ), recompress_profile: profile },
     });
 
     const newBytes = fs.statSync(outPath).size;

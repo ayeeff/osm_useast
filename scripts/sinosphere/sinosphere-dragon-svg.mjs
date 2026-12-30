@@ -1,146 +1,189 @@
 #!/usr/bin/env node
 // scripts/sinosphere/sinosphere-dragon-svg.mjs
-// Renders traditional Chinese temple/palace roof ridge dragons (屋脊龙 / 双龙戏珠 / 龙吻):
-//   - Sweeping golden serpentine bodies with cobalt/jade dorsal scales and flaming mane spines
-//   - Upturned dragon heads with crimson mouths & whiskers curling off ridge ends (龙吻)
-//   - Twin dragons facing a central flaming pearl (双龙戏珠) along grand pagoda ridges
+// Renders BIG, full-body sculptural Chinese dragons (金龙 / 屋脊真龙) perched across Sinosphere roofs:
+//   - Tapered serpentine S-curved full body (22-56px span) with cast roof shadow
+//   - Cobalt-blue / jade-green dorsal scale ridge + golden flame dorsal fin spines
+//   - 4 clawed legs gripping the roof tiles + fanned flame tail
+//   - Large fierce dragon head with antlers, golden mane, crimson open jaws, whiskers & glowing pearl
 
 const D = {
-  ink: "#231f19",
-  goldBright: "#f7d478",
-  gold: "#e8ad3c",
-  goldDark: "#b5741c",
-  crimson: "#d43326",
-  crimsonDark: "#9c231b",
-  cobalt: "#2b5592",
-  jade: "#369478",
-  cream: "#fff6d6",
+  ink: "#1c1712",
+  goldLight: "#ffe38a",
+  gold: "#f0b43c",
+  goldDeep: "#c47d1c",
+  belly: "#fff2c2",
+  crimson: "#d93426",
+  crimsonDark: "#961e16",
+  cobalt: "#275496",
+  jade: "#2f9474",
+  cream: "#fff8de",
 };
 
 const f1 = (n) => String(Math.round(n * 10) / 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-// Draw a single ornate Chinese roof dragon along a local segment from tail (t0) to head (t1)
-// in ridge-aligned coordinates: origin (ox, oy), unit tangent (tx, ty), upward normal (0, -1).
-function drawSingleDragon(out, ox, oy, tx, ty, len, dir, scaleCol, scale) {
-  // Helper: map local (u along ridge from tail->head, v upward) to SVG coords
-  const pt = (u, v) => ({
-    x: ox + tx * (u * dir) - ty * (v * 0.15),
-    y: oy + ty * (u * dir) - v,
+// Sample a smooth cubic/sinusoidal serpentine spine from tail (t=0) to neck (t=1)
+function spinePt(t, len, amp) {
+  // Dramatic S-coil: tail swoops up -> wide low belly -> high arched back -> raised neck
+  const x = (t - 0.5) * len;
+  const y = -Math.sin(t * Math.PI * 2.15 - 0.35) * amp - t * amp * 0.45;
+  return { x, y };
+}
+
+// Draw a BIG full-body Chinese dragon centered at (cx, cy), scaled to fit a roof of size (rw, rh).
+// flip = 1 (facing right) or -1 (facing left), scaleCol = cobalt or jade dorsal scale accent.
+export function drawFullBodyRoofDragon(out, cx, cy, rw, rh, opts = {}) {
+  const span = clamp(Math.max(rw, rh) * 0.92, 18, 56);
+  const s = span / 32; // normalized scale factor (~0.6 to 1.75)
+  const dir = opts.flip ? -1 : 1;
+  const scaleCol = opts.scaleCol || D.cobalt;
+  const amp = 5.4 * s;
+  const liftY = opts.liftY ?? (3.5 * s);
+
+  // Transform local dragon space (lx along body, ly vertical) to SVG coords
+  const toWorld = (lx, ly) => ({
+    x: cx + lx * dir,
+    y: cy + ly - liftY,
   });
 
-  const s = clamp(scale, 0.55, 2.2);
-  // Sweeping S-curve serpentine body: tail curls up -> dip -> arched back -> raised fierce head
-  const pTailTip = pt(-0.08 * len, 3.8 * s);
-  const pTail    = pt(0.06 * len, 1.3 * s);
-  const pDip     = pt(0.32 * len, 0.5 * s);
-  const pArch    = pt(0.62 * len, 2.4 * s);
-  const pNeck    = pt(0.84 * len, 1.5 * s);
-  const pHead    = pt(0.98 * len, 3.1 * s);
-  const pSnout   = pt(1.09 * len, 2.6 * s);
-
-  const bodyD =
-    `M${f1(pTailTip.x)},${f1(pTailTip.y)} ` +
-    `Q${f1(pTail.x)},${f1(pTail.y)} ${f1(pDip.x)},${f1(pDip.y)} ` +
-    `Q${f1(pArch.x)},${f1(pArch.y + 1.4 * s)} ${f1(pNeck.x)},${f1(pNeck.y)} ` +
-    `Q${f1(pHead.x - tx * dir * 1.2 * s)},${f1(pHead.y - 0.6 * s)} ${f1(pHead.x)},${f1(pHead.y)}`;
-
-  // 1) Crimson flame cloud / under-ridge scroll supporting the dragon
-  const cA = pt(0.18 * len, 0.2 * s), cB = pt(0.74 * len, 0.2 * s), cM = pt(0.46 * len, 1.3 * s);
-  out.push(`<path d="M${f1(cA.x)},${f1(cA.y)} Q${f1(cM.x)},${f1(cM.y)} ${f1(cB.x)},${f1(cB.y)}" fill="none" stroke="${D.crimson}" stroke-width="${f1(1.3 * s)}" stroke-linecap="round"/>`);
-
-  // 2) Dark ink outline + rich golden serpentine body
-  out.push(`<path d="${bodyD}" fill="none" stroke="${D.ink}" stroke-width="${f1(2.8 * s)}" stroke-linecap="round" stroke-linejoin="round"/>`);
-  out.push(`<path d="${bodyD}" fill="none" stroke="${D.gold}" stroke-width="${f1(1.85 * s)}" stroke-linecap="round" stroke-linejoin="round"/>`);
-
-  // 3) Cobalt-blue or jade-green dorsal scale stripe along the arched back (like the reference photo!)
-  const scA = pt(0.28 * len, 0.8 * s), scM = pt(0.56 * len, 2.3 * s), scB = pt(0.78 * len, 1.8 * s);
-  out.push(`<path d="M${f1(scA.x)},${f1(scA.y)} Q${f1(scM.x)},${f1(scM.y)} ${f1(scB.x)},${f1(scB.y)}" fill="none" stroke="${scaleCol}" stroke-width="${f1(0.95 * s)}" stroke-linecap="round"/>`);
-
-  // 4) Flaming golden dorsal spikes / mane crest along back & tail
-  const spikeUs = [0.02, 0.22, 0.45, 0.65, 0.88];
-  let spD = "";
-  for (let i = 0; i < spikeUs.length; i++) {
-    const u = spikeUs[i];
-    const baseV = (i === 0 ? 2.6 : i === 2 ? 2.0 : i === 4 ? 2.6 : 1.4) * s;
-    const b = pt(u * len, baseV);
-    const tip = pt((u - 0.05) * len, baseV + (i === 0 || i === 4 ? 1.9 : 1.3) * s);
-    spD += `M${f1(b.x)},${f1(b.y)}L${f1(tip.x)},${f1(tip.y)}`;
+  // 1) Sample spine points & compute thick tapered body ribbon (wide torso, slender neck & tail)
+  const N = 18;
+  const spine = [];
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const p = spinePt(t, span * 0.88, amp);
+    const w = toWorld(p.x, p.y);
+    // Thickness profile: thin whip tail -> muscular arched body -> slight neck taper
+    const rad = (0.65 + 2.15 * Math.sin(Math.pow(t, 0.72) * Math.PI) + (t > 0.7 ? 0.55 : 0)) * s;
+    spine.push({ x: w.x, y: w.y, t, rad });
   }
-  out.push(`<path d="${spD}" fill="none" stroke="${D.goldBright}" stroke-width="${f1(0.75 * s)}" stroke-linecap="round"/>`);
 
-  // 5) Fierce upturned dragon head, golden horns, crimson open mouth & bright eye
-  out.push(`<circle cx="${f1(pHead.x)}" cy="${f1(pHead.y)}" r="${f1(1.35 * s)}" fill="${D.goldBright}" stroke="${D.ink}" stroke-width="${f1(0.45 * s)}"/>`);
-  out.push(`<path d="M${f1(pHead.x)},${f1(pHead.y + 0.2 * s)} L${f1(pSnout.x)},${f1(pSnout.y)}" stroke="${D.crimson}" stroke-width="${f1(0.9 * s)}" stroke-linecap="round"/>`);
-  const hornTip = pt(0.92 * len, 4.7 * s);
-  out.push(`<path d="M${f1(pHead.x)},${f1(pHead.y - 0.6 * s)} L${f1(hornTip.x)},${f1(hornTip.y)}" stroke="${D.goldBright}" stroke-width="${f1(0.65 * s)}" stroke-linecap="round"/>`);
-  out.push(`<circle cx="${f1(pHead.x + tx * dir * 0.35 * s)}" cy="${f1(pHead.y - 0.25 * s)}" r="${f1(0.35 * s)}" fill="${D.ink}"/>`);
+  // Compute left/right offset normals along spine for a true filled full-body polygon
+  const topEdge = [], botEdge = [];
+  for (let i = 0; i <= N; i++) {
+    const prev = spine[Math.max(0, i - 1)];
+    const next = spine[Math.min(N, i + 1)];
+    const dx = next.x - prev.x, dy = next.y - prev.y;
+    const dl = Math.hypot(dx, dy) || 1;
+    // Perpendicular upward/downward normal
+    let nx = -dy / dl, ny = dx / dl;
+    if (ny > 0) { nx = -nx; ny = -ny; }
+    topEdge.push({ x: spine[i].x + nx * spine[i].rad, y: spine[i].y + ny * spine[i].rad });
+    botEdge.push({ x: spine[i].x - nx * spine[i].rad, y: spine[i].y - ny * spine[i].rad });
+  }
+
+  const bodyPolyD =
+    "M" + topEdge.map(p => `${f1(p.x)},${f1(p.y)}`).join("L") +
+    "L" + botEdge.slice().reverse().map(p => `${f1(p.x)},${f1(p.y)}`).join("L") + "Z";
+
+  // 2) Soft dark cast shadow on the roof tiles directly beneath the dragon
+  const shadowPts = spine.map(p => `${f1(p.x + 1.2 * s)},${f1(p.y + 3.2 * s)}`).join("L");
+  out.push(`<path d="M${shadowPts}" fill="none" stroke="${D.ink}" stroke-opacity="0.34" stroke-width="${f1(4.2 * s)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+
+  // 3) Swirling crimson flame-cloud scrolls beneath the dragon's coils (like traditional temple roofs!)
+  for (const idx of [4, 11]) {
+    const p = spine[idx];
+    const r = 2.6 * s;
+    out.push(`<path d="M${f1(p.x - r * 1.4)},${f1(p.y + 1.8 * s)} Q${f1(p.x)},${f1(p.y - 0.6 * s)} ${f1(p.x + r * 1.4)},${f1(p.y + 1.8 * s)}" fill="none" stroke="${D.crimson}" stroke-width="${f1(1.8 * s)}" stroke-linecap="round"/>`);
+  }
+
+  // 4) 4 Clawed Dragon Legs gripping the roof (back legs near t=0.28, front legs near t=0.72)
+  for (const idx of [5, 6, 12, 13]) {
+    const p = spine[idx];
+    const spread = (idx % 2 === 0 ? -1.4 : 1.6) * s * dir;
+    const kneeX = p.x + spread, kneeY = p.y + 2.6 * s;
+    const footX = kneeX + spread * 0.7, footY = kneeY + 1.9 * s;
+    out.push(`<path d="M${f1(p.x)},${f1(p.y + 0.6 * s)} L${f1(kneeX)},${f1(kneeY)} L${f1(footX)},${f1(footY)}" fill="none" stroke="${D.ink}" stroke-width="${f1(2.2 * s)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+    out.push(`<path d="M${f1(p.x)},${f1(p.y + 0.6 * s)} L${f1(kneeX)},${f1(kneeY)} L${f1(footX)},${f1(footY)}" fill="none" stroke="${D.gold}" stroke-width="${f1(1.25 * s)}" stroke-linecap="round" stroke-linejoin="round"/>`);
+    // Tiny splayed golden claws
+    out.push(`<path d="M${f1(footX - 0.9 * s)},${f1(footY + 0.4 * s)} L${f1(footX)},${f1(footY)} L${f1(footX + 0.9 * s)},${f1(footY + 0.5 * s)}" fill="none" stroke="${D.goldLight}" stroke-width="${f1(0.65 * s)}" stroke-linecap="round"/>`);
+  }
+
+  // 5) Flaming fanned dragon tail plume (at spine[0])
+  const tail = spine[0];
+  const tailD =
+    `M${f1(tail.x)},${f1(tail.y)} ` +
+    `L${f1(tail.x - 4.6 * s * dir)},${f1(tail.y - 3.6 * s)} ` +
+    `L${f1(tail.x - 2.4 * s * dir)},${f1(tail.y - 0.8 * s)} ` +
+    `L${f1(tail.x - 5.2 * s * dir)},${f1(tail.y - 0.4 * s)} ` +
+    `L${f1(tail.x - 2.2 * s * dir)},${f1(tail.y + 1.2 * s)} ` +
+    `L${f1(tail.x - 3.8 * s * dir)},${f1(tail.y + 2.6 * s)} Z`;
+  out.push(`<path d="${tailD}" fill="${D.crimson}" stroke="${D.ink}" stroke-width="${f1(0.65 * s)}" stroke-linejoin="round"/>`);
+  out.push(`<path d="M${f1(tail.x)},${f1(tail.y)} L${f1(tail.x - 4.2 * s * dir)},${f1(tail.y - 2.8 * s)}" stroke="${D.goldLight}" stroke-width="${f1(0.95 * s)}" stroke-linecap="round"/>`);
+
+  // 6) Filled golden full-body dragon torso + dark ink outline
+  out.push(`<path d="${bodyPolyD}" fill="${D.gold}" stroke="${D.ink}" stroke-width="${f1(0.95 * s)}" stroke-linejoin="round"/>`);
+
+  // 7) Pale cream belly ridge along bottom edge + cobalt/jade dorsal scale band along top edge
+  const dorsalD = "M" + spine.slice(2, N - 1).map(p => `${f1(p.x)},${f1(p.y - p.rad * 0.32)}`).join("L");
+  const bellyD  = "M" + spine.slice(3, N - 2).map(p => `${f1(p.x)},${f1(p.y + p.rad * 0.45)}`).join("L");
+  out.push(`<path d="${bellyD}" fill="none" stroke="${D.belly}" stroke-width="${f1(1.1 * s)}" stroke-linecap="round"/>`);
+  out.push(`<path d="${dorsalD}" fill="none" stroke="${scaleCol}" stroke-width="${f1(1.55 * s)}" stroke-linecap="round" stroke-dasharray="${f1(2.2 * s)},${f1(0.8 * s)}"/>`);
+
+  // 8) Dramatic zigzagging golden flame dorsal spikes running down the entire back!
+  let spikesD = "";
+  for (let i = 1; i < N; i += 2) {
+    const p = topEdge[i];
+    const hSp = (i > 13 ? 2.8 : 2.1) * s;
+    spikesD += `M${f1(p.x)},${f1(p.y)}L${f1(p.x - 1.1 * s * dir)},${f1(p.y - hSp)}`;
+  }
+  out.push(`<path d="${spikesD}" fill="none" stroke="${D.crimson}" stroke-width="${f1(1.35 * s)}" stroke-linecap="round"/>`);
+  out.push(`<path d="${spikesD}" fill="none" stroke="${D.goldLight}" stroke-width="${f1(0.75 * s)}" stroke-linecap="round"/>`);
+
+  // 9) Big Expressive Dragon Head at spine[N]: fierce jaws, horns/antlers, flaming mane, whiskers & eye!
+  const hd = spine[N];
+  const snoutX = hd.x + 4.4 * s * dir, snoutY = hd.y - 0.5 * s;
+  const jawX   = hd.x + 3.8 * s * dir, jawY   = hd.y + 1.9 * s;
+  // Flaming golden mane behind the head
+  const maneD =
+    `M${f1(hd.x - 0.5 * s * dir)},${f1(hd.y - 1.5 * s)} ` +
+    `L${f1(hd.x - 4.4 * s * dir)},${f1(hd.y - 4.8 * s)} ` +
+    `L${f1(hd.x - 2.2 * s * dir)},${f1(hd.y - 1.4 * s)} ` +
+    `L${f1(hd.x - 4.8 * s * dir)},${f1(hd.y - 2.2 * s)} ` +
+    `L${f1(hd.x - 1.6 * s * dir)},${f1(hd.y + 0.5 * s)} Z`;
+  out.push(`<path d="${maneD}" fill="${D.crimson}" stroke="${D.ink}" stroke-width="${f1(0.6 * s)}" stroke-linejoin="round"/>`);
+
+  // Open crimson mouth & golden head/snout
+  out.push(`<path d="M${f1(hd.x)},${f1(hd.y - 0.2 * s)} L${f1(snoutX)},${f1(snoutY)} L${f1(jawX)},${f1(jawY)} Z" fill="${D.crimson}" stroke="${D.ink}" stroke-width="${f1(0.65 * s)}" stroke-linejoin="round"/>`);
+  // Upper snout & skull
+  out.push(`<ellipse cx="${f1(hd.x + 1.1 * s * dir)}" cy="${f1(hd.y - 0.7 * s)}" rx="${f1(2.8 * s)}" ry="${f1(1.85 * s)}" fill="${D.goldLight}" stroke="${D.ink}" stroke-width="${f1(0.75 * s)}"/>`);
+  // Lower jaw
+  out.push(`<path d="M${f1(hd.x + 0.2 * s * dir)},${f1(hd.y + 1.0 * s)} L${f1(jawX)},${f1(jawY)}" stroke="${D.gold}" stroke-width="${f1(1.1 * s)}" stroke-linecap="round"/>`);
+  // Sweeping golden antlers/horns
+  out.push(`<path d="M${f1(hd.x)},${f1(hd.y - 1.8 * s)} L${f1(hd.x - 2.2 * s * dir)},${f1(hd.y - 5.4 * s)} M${f1(hd.x + 0.8 * s * dir)},${f1(hd.y - 1.9 * s)} L${f1(hd.x - 0.6 * s * dir)},${f1(hd.y - 5.1 * s)}" stroke="${D.ink}" stroke-width="${f1(1.35 * s)}" stroke-linecap="round"/>`);
+  out.push(`<path d="M${f1(hd.x)},${f1(hd.y - 1.8 * s)} L${f1(hd.x - 2.2 * s * dir)},${f1(hd.y - 5.4 * s)} M${f1(hd.x + 0.8 * s * dir)},${f1(hd.y - 1.9 * s)} L${f1(hd.x - 0.6 * s * dir)},${f1(hd.y - 5.1 * s)}" stroke="${D.goldLight}" stroke-width="${f1(0.75 * s)}" stroke-linecap="round"/>`);
+  // Long curling golden dragon whiskers (龙须)
+  out.push(`<path d="M${f1(snoutX)},${f1(snoutY)} Q${f1(snoutX + 2.4 * s * dir)},${f1(snoutY - 2.2 * s)} ${f1(snoutX + 3.6 * s * dir)},${f1(snoutY - 0.4 * s)}" fill="none" stroke="${D.goldLight}" stroke-width="${f1(0.65 * s)}" stroke-linecap="round"/>`);
+  // Fierce glowing eye
+  out.push(`<circle cx="${f1(hd.x + 1.5 * s * dir)}" cy="${f1(hd.y - 1.0 * s)}" r="${f1(0.7 * s)}" fill="${D.cream}" stroke="${D.ink}" stroke-width="${f1(0.35 * s)}"/>`);
+  out.push(`<circle cx="${f1(hd.x + 1.65 * s * dir)}" cy="${f1(hd.y - 1.0 * s)}" r="${f1(0.32 * s)}" fill="${D.ink}"/>`);
+
+  // 10) Floating Glowing Flaming Pearl (火珠) right in front of the dragon's jaws!
+  const px = snoutX + 3.4 * s * dir, py = snoutY - 0.9 * s;
+  const pr = 1.85 * s;
+  out.push(`<circle cx="${f1(px)}" cy="${f1(py)}" r="${f1(pr * 1.55)}" fill="${D.crimson}" fill-opacity="0.72"/>`);
+  out.push(`<circle cx="${f1(px)}" cy="${f1(py)}" r="${f1(pr)}" fill="${D.goldLight}" stroke="${D.ink}" stroke-width="${f1(0.55 * s)}"/>`);
+  out.push(`<circle cx="${f1(px - pr * 0.25)}" cy="${f1(py - pr * 0.25)}" r="${f1(pr * 0.4)}" fill="${D.cream}"/>`);
 }
 
-// Draw upturned golden dragon-head ridge finials (龙吻 / 鸱吻) curling up at both ends of a ridge
-export function drawRidgeEndDragons(out, rA, rB, scale = 1.0) {
-  const dx = rB.x - rA.x, dy = rB.y - rA.y;
-  const len = Math.hypot(dx, dy) || 1;
-  const tx = dx / len, ty = dy / len;
-  const s = clamp(scale, 0.55, 1.8);
-
-  for (const [end, dir] of [[rA, -1], [rB, 1]]) {
-    // Sweeping golden dragon neck curving outward & upward from the ridge end
-    const midX = end.x + tx * dir * (1.8 * s), midY = end.y + ty * dir * (1.8 * s) - 1.6 * s;
-    const tipX = end.x + tx * dir * (1.0 * s), tipY = end.y + ty * dir * (1.0 * s) - 4.2 * s;
-    const jawX = tipX - tx * dir * (1.3 * s), jawY = tipY + 0.9 * s;
-    const d = `M${f1(end.x)},${f1(end.y)} Q${f1(midX)},${f1(midY)} ${f1(tipX)},${f1(tipY)}`;
-    out.push(`<path d="${d}" fill="none" stroke="${D.ink}" stroke-width="${f1(2.6 * s)}" stroke-linecap="round"/>`);
-    out.push(`<path d="${d}" fill="none" stroke="${D.gold}" stroke-width="${f1(1.65 * s)}" stroke-linecap="round"/>`);
-    // Flaming golden crest spines curling off the outer back of the dragon
-    out.push(`<path d="M${f1(midX)},${f1(midY)} L${f1(midX + tx * dir * 1.4 * s)},${f1(midY - 1.1 * s)} M${f1(tipX)},${f1(tipY)} L${f1(tipX + tx * dir * 0.9 * s)},${f1(tipY - 1.5 * s)}" stroke="${D.goldBright}" stroke-width="${f1(0.7 * s)}" stroke-linecap="round"/>`);
-    // Dragon head + crimson mouth facing inward toward the ridge
-    out.push(`<circle cx="${f1(tipX)}" cy="${f1(tipY)}" r="${f1(1.15 * s)}" fill="${D.goldBright}" stroke="${D.ink}" stroke-width="${f1(0.45 * s)}"/>`);
-    out.push(`<path d="M${f1(tipX)},${f1(tipY + 0.2 * s)} L${f1(jawX)},${f1(jawY)}" stroke="${D.crimson}" stroke-width="${f1(0.8 * s)}" stroke-linecap="round"/>`);
-  }
-}
-
-// Draw Twin Dragons Playing with a Flaming Pearl (双龙戏珠) along a roof ridge from rA to rB.
+// Convenience wrapper for roof ridges (used by Paifang gates & ridged pagodas)
 export function drawRoofRidgeDragons(out, rA, rB, opts = {}) {
-  const dx = rB.x - rA.x, dy = rB.y - rA.y;
-  const ridgeLen = Math.hypot(dx, dy);
-  if (ridgeLen < 5.5) return;
-
-  const tx = dx / ridgeLen, ty = dy / ridgeLen;
   const mx = (rA.x + rB.x) * 0.5, my = (rA.y + rB.y) * 0.5;
-  const scaleCol = opts.scaleCol || D.cobalt;
-  const s = clamp(ridgeLen / 18, 0.62, 1.55);
-
-  // Crimson-and-gold curved ornamental ridge rail under the dragons (matching reference photo!)
-  out.push(`<path d="M${f1(rA.x)},${f1(rA.y)} L${f1(rB.x)},${f1(rB.y)}" stroke="${D.crimson}" stroke-width="${f1(2.2 * s)}" stroke-linecap="round"/>`);
-  out.push(`<path d="M${f1(rA.x)},${f1(rA.y + 0.6 * s)} L${f1(rB.x)},${f1(rB.y + 0.6 * s)}" stroke="${D.goldBright}" stroke-width="${f1(0.85 * s)}" stroke-linecap="round"/>`);
-
-  // Upturned dragon-head finials at both ridge ends (龙吻)
-  drawRidgeEndDragons(out, rA, rB, s * 0.92);
-
-  // Twin serpentine dragons on medium/long ridges facing the central flaming pearl (双龙戏珠)
-  if (ridgeLen >= 10.5) {
-    const dragonLen = clamp(ridgeLen * 0.34, 4.0, 14.0);
-    const startOff = ridgeLen * 0.44;
-    const leftTailX = mx - tx * startOff, leftTailY = my - ty * startOff;
-    const rightTailX = mx + tx * startOff, rightTailY = my + ty * startOff;
-    drawSingleDragon(out, leftTailX, leftTailY, tx, ty, dragonLen, 1, scaleCol, s);
-    drawSingleDragon(out, rightTailX, rightTailY, tx, ty, dragonLen, -1, scaleCol, s);
-
-    // Central glowing flaming pearl (火珠) suspended between the two dragons' jaws
-    const pr = clamp(1.35 * s, 0.9, 2.4);
-    const py = my - 2.9 * s;
-    out.push(`<circle cx="${f1(mx)}" cy="${f1(py)}" r="${f1(pr * 1.45)}" fill="${D.crimson}" fill-opacity="0.72"/>`);
-    out.push(`<circle cx="${f1(mx)}" cy="${f1(py)}" r="${f1(pr)}" fill="${D.goldBright}" stroke="${D.ink}" stroke-width="${f1(0.4 * s)}"/>`);
-    out.push(`<circle cx="${f1(mx - pr * 0.25)}" cy="${f1(py - pr * 0.25)}" r="${f1(pr * 0.38)}" fill="${D.cream}"/>`);
-  }
+  const ridgeLen = Math.hypot(rB.x - rA.x, rB.y - rA.y);
+  if (ridgeLen < 8) return;
+  drawFullBodyRoofDragon(out, mx, my, Math.max(ridgeLen * 1.25, 22), Math.max(ridgeLen * 0.8, 16), {
+    scaleCol: opts.scaleCol || D.cobalt,
+    flip: opts.flip || false,
+    liftY: 2.2,
+  });
 }
 
-// Draw a coiled / sweeping golden dragon sculpture crowning a compact/pyramidal pagoda apex
-export function drawApexRoofDragon(out, ax, ay, minDim, scaleCol = D.cobalt) {
-  if (minDim < 10) return;
-  const s = clamp(minDim / 18, 0.65, 1.45);
-  const rA = { x: ax - 5.2 * s, y: ay + 0.6 * s };
-  const rB = { x: ax + 5.2 * s, y: ay + 0.6 * s };
-  drawSingleDragon(out, rA.x, rA.y, 1, 0, 10.4 * s, 1, scaleCol, s);
+// Convenience wrapper for compact/pyramidal pagoda apexes
+export function drawApexRoofDragon(out, ax, ay, minDim, scaleCol = D.cobalt, flip = false) {
+  if (minDim < 11) return;
+  drawFullBodyRoofDragon(out, ax, ay, Math.max(minDim * 1.35, 22), Math.max(minDim * 1.1, 18), {
+    scaleCol,
+    flip,
+    liftY: 1.5,
+  });
 }

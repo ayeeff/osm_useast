@@ -7,7 +7,7 @@
 //   elongated halls get hip-and-gable pagoda roofs (歇山顶) with elevated ridge beams.
 // - Walls use the 58-color Sinosphere palette from D:\github\imageschedule2\sinosphere_ref*.jpg.
 import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
-import { drawRoofRidgeDragons, drawApexRoofDragon } from "./sinosphere-dragon-svg.mjs";
+import { drawFullBodyRoofDragon, drawRoofRidgeDragons, drawApexRoofDragon } from "./sinosphere-dragon-svg.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -449,9 +449,11 @@ export function makeSinosphereExteriorSvg(seed, spec) {
     : rStyle === "courtyard" ? 0.42
     : use === "commercial" ? 0.65 : 0.22;
   const wantSolar = minDim >= 7 && areaPx >= 75 && rnd() < solarChance;
-  const dragonScaleCol = (rStyle === "solar_pagoda" || rStyle === "eco_terrace") ? "#369478" : "#2b5592";
-  const wantDragon = (minDim >= 9 && areaPx >= 110 && rnd() < (rStyle === "imperial" || rStyle === "pagoda" ? 0.65 : 0.42))
-    || (use === "commercial" && minDim >= 11 && rnd() < 0.72);
+  const dragonScaleCol = (rStyle === "solar_pagoda" || rStyle === "eco_terrace") ? "#2f9474" : "#275496";
+  const dragonFlip = rnd() < 0.5;
+  // Place BIG full-body Chinese dragons selectively on medium-to-large roofs & landmark halls so each one pops!
+  const wantDragon = (minDim >= 12 && areaPx >= 170 && rnd() < (rStyle === "imperial" || rStyle === "pagoda" ? 0.48 : 0.34))
+    || (use === "commercial" && minDim >= 14 && rnd() < 0.58);
 
   // Tall buildings / commercial halls get a 2-tier or 3-tier stacked Chinese pagoda roof crown;
   // sporting grandstands render as open-air stadium bowls (NO pagoda roof!); retail gets market skylight roofs.
@@ -463,19 +465,16 @@ export function makeSinosphereExteriorSvg(seed, spec) {
     drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, S.cream, S.jadeWater, S.ink);
   } else if (!multiTier && rStyle === "solar_pagoda" && minDim >= 6) {
     drawSolarTerraceRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, false, wantSolar || minDim >= 8, rnd);
-    if (wantDragon && rw >= 12) drawRoofRidgeDragons(roofOut, { x: rcX - rw * 0.32, y: ry0 + 1.5 }, { x: rcX + rw * 0.32, y: ry0 + 1.5 }, { scaleCol: dragonScaleCol });
+    if (wantDragon) drawFullBodyRoofDragon(roofOut, rcX, rcY, rw, rh, { scaleCol: dragonScaleCol, flip: dragonFlip });
   } else if (!multiTier && rStyle === "eco_terrace" && minDim >= 6) {
     drawSolarTerraceRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, true, wantSolar, rnd);
-    if (wantDragon && rw >= 12) drawRoofRidgeDragons(roofOut, { x: rcX - rw * 0.32, y: ry0 + 1.5 }, { x: rcX + rw * 0.32, y: ry0 + 1.5 }, { scaleCol: dragonScaleCol });
+    if (wantDragon) drawFullBodyRoofDragon(roofOut, rcX, rcY, rw, rh, { scaleCol: dragonScaleCol, flip: dragonFlip });
   } else if (!multiTier && rStyle === "courtyard" && minDim >= 7) {
     drawCourtyardRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, wantSolar, rnd);
-    if (wantDragon && rw >= 11) drawRoofRidgeDragons(roofOut, { x: rcX - rw * 0.34, y: ry0 + 1.8 }, { x: rcX + rw * 0.34, y: ry0 + 1.8 }, { scaleCol: dragonScaleCol });
+    if (wantDragon) drawFullBodyRoofDragon(roofOut, rcX, rcY, rw, rh, { scaleCol: dragonScaleCol, flip: dragonFlip });
   } else if (!multiTier && rStyle === "matouqiang" && minDim >= 6) {
     drawMatouqiangRoof(roofOut, roofRings[0], rcX, rcY, rw, rh, roofCol, wantSolar, rnd);
-    if (wantDragon && Math.max(rw, rh) >= 11) {
-      const horiz = rw >= rh, hl = (horiz ? rw : rh) * 0.34;
-      drawRoofRidgeDragons(roofOut, { x: rcX - (horiz ? hl : 0), y: rcY - (horiz ? 0 : hl) }, { x: rcX + (horiz ? hl : 0), y: rcY + (horiz ? 0 : hl) }, { scaleCol: dragonScaleCol });
-    }
+    if (wantDragon) drawFullBodyRoofDragon(roofOut, rcX, rcY, rw, rh, { scaleCol: dragonScaleCol, flip: dragonFlip });
   } else if (multiTier) {
     // Tier 1: main sweeping pagoda eave skirt
     drawPagodaTier(roofOut, roofRings[0], rcX, rcY, roofCol, {

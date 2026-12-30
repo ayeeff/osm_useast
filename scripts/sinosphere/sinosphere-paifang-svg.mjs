@@ -4,6 +4,7 @@
 // Modeled after traditional Chinatown gates: 4 vermilion red columns on stone plinths, cobalt-blue
 // crossbeams with gold/cream lattice trim, central red-and-gold plaque, hanging red lanterns, and
 // 3-tier staggered upturned terracotta-red pagoda roofs with ivory/gold ridge horns & crest.
+import { drawRoofRidgeDragons } from "./sinosphere-dragon-svg.mjs";
 
 const P = {
   ink: "#231f19",
@@ -205,9 +206,9 @@ export function makePaifangGateSvg(gate, crop) {
     out.push('<path d="' + dRidge + '" fill="none" stroke="' + P.ink + '" stroke-width="' + f1(sw * 3.0) + '" stroke-linecap="round"/>');
     out.push('<path d="' + dRidge + '" fill="none" stroke="' + P.cream + '" stroke-width="' + f1(sw * 1.7) + '" stroke-linecap="round"/>');
 
-    // Central golden pearl/sunburst crest on the main top roof
+    // Central twin golden ridge dragons facing the flaming pearl on the main top Paifang roof
     if (isCenter) {
-      out.push('<circle cx="' + f1(rMid.x) + '" cy="' + f1(rMid.y - roofH * 0.32) + '" r="' + f1(1.5 * Math.pow(colScale, 0.6)) + '" fill="' + P.gold + '" stroke="' + P.ink + '" stroke-width="' + f1(sw * 0.8) + '"/>');
+      drawRoofRidgeDragons(out, rL, rR, { scaleCol: "#2b5592" });
     }
   };
 

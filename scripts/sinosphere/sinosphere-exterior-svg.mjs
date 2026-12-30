@@ -7,6 +7,7 @@
 //   elongated halls get hip-and-gable pagoda roofs (歇山顶) with elevated ridge beams.
 // - Walls use the 58-color Sinosphere palette from D:\github\imageschedule2\sinosphere_ref*.jpg.
 import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
+import { drawRoofRidgeDragons, drawApexRoofDragon } from "./sinosphere-dragon-svg.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -211,14 +212,19 @@ function drawPagodaTier(out, ring, rcX, rcY, roofCol, opts) {
   // Pale ceramic hip ridges (垂脊) + upturned corner tips
   out.push('<path d="' + hipPaths.join("") + '" fill="none" stroke="' + mix(roofCol, S.cream, 0.48) + '" stroke-opacity="0.72" stroke-width="0.75" stroke-linecap="round"/>');
 
-  // 4) Main ridge beam (正脊) or Golden Lotus Finial (宝顶)
+  // 4) Main ridge beam (正脊) with Chinese roof dragons (屋脊龙 / 双龙戏珠) or Golden Lotus Finial (宝顶)
   if (!isTieredBase) {
     if (useRidge) {
       out.push('<path d="M' + f1(rA.x) + "," + f1(rA.y) + "L" + f1(rB.x) + "," + f1(rB.y) + '" stroke="' + S.ink + '" stroke-width="1.9" stroke-linecap="round"/>');
       out.push('<path d="M' + f1(rA.x) + "," + f1(rA.y) + "L" + f1(rB.x) + "," + f1(rB.y) + '" stroke="' + S.cream + '" stroke-width="1.0" stroke-linecap="round"/>');
-      // Small golden ridge-end ornaments (鸱吻)
-      out.push('<circle cx="' + f1(rA.x) + '" cy="' + f1(rA.y - 0.6) + '" r="1.0" fill="' + S.goldLight + '" stroke="' + S.ink + '" stroke-width="0.45"/>');
-      out.push('<circle cx="' + f1(rB.x) + '" cy="' + f1(rB.y - 0.6) + '" r="1.0" fill="' + S.goldLight + '" stroke="' + S.ink + '" stroke-width="0.45"/>');
+      const ridgeLen = Math.hypot(rB.x - rA.x, rB.y - rA.y);
+      if (opts.hasDragon && ridgeLen >= 5.5) {
+        drawRoofRidgeDragons(out, rA, rB, { scaleCol: opts.dragonScaleCol || "#2b5592" });
+      } else {
+        // Small golden ridge-end ornaments (鸱吻)
+        out.push('<circle cx="' + f1(rA.x) + '" cy="' + f1(rA.y - 0.6) + '" r="1.0" fill="' + S.goldLight + '" stroke="' + S.ink + '" stroke-width="0.45"/>');
+        out.push('<circle cx="' + f1(rB.x) + '" cy="' + f1(rB.y - 0.6) + '" r="1.0" fill="' + S.goldLight + '" stroke="' + S.ink + '" stroke-width="0.45"/>');
+      }
     } else if (hasFinial) {
       const fx = rA.x, fy = rA.y;
       const needle = spireH > 0 ? spireH : clamp(apexH * 0.45, 2.2, 6.5);
@@ -226,6 +232,9 @@ function drawPagodaTier(out, ring, rcX, rcY, roofCol, opts) {
       out.push('<path d="M' + f1(fx) + "," + f1(fy - 1.2) + "L" + f1(fx) + "," + f1(fy - 1.2 - needle) + '" stroke="' + S.goldLight + '" stroke-width="0.65" stroke-linecap="round"/>');
       out.push('<circle cx="' + f1(fx) + '" cy="' + f1(fy - 0.8) + '" r="' + f1(clamp(apexH * 0.16, 1.1, 2.4)) + '" fill="' + S.brass + '" stroke="' + S.ink + '" stroke-width="0.55"/>');
       out.push('<circle cx="' + f1(fx - 0.3) + '" cy="' + f1(fy - 1.1) + '" r="' + f1(clamp(apexH * 0.07, 0.5, 1.0)) + '" fill="' + S.cream + '"/>');
+      if (opts.hasDragon && Math.min(rw, rh) >= 11) {
+        drawApexRoofDragon(out, fx, fy - 0.4, Math.min(rw, rh), opts.dragonScaleCol || "#2b5592");
+      }
     }
   }
 }
@@ -440,6 +449,9 @@ export function makeSinosphereExteriorSvg(seed, spec) {
     : rStyle === "courtyard" ? 0.42
     : use === "commercial" ? 0.65 : 0.22;
   const wantSolar = minDim >= 7 && areaPx >= 75 && rnd() < solarChance;
+  const dragonScaleCol = (rStyle === "solar_pagoda" || rStyle === "eco_terrace") ? "#369478" : "#2b5592";
+  const wantDragon = (minDim >= 9 && areaPx >= 110 && rnd() < (rStyle === "imperial" || rStyle === "pagoda" ? 0.65 : 0.42))
+    || (use === "commercial" && minDim >= 11 && rnd() < 0.72);
 
   // Tall buildings / commercial halls get a 2-tier or 3-tier stacked Chinese pagoda roof crown;
   // sporting grandstands render as open-air stadium bowls (NO pagoda roof!); retail gets market skylight roofs.
@@ -451,12 +463,19 @@ export function makeSinosphereExteriorSvg(seed, spec) {
     drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, S.cream, S.jadeWater, S.ink);
   } else if (!multiTier && rStyle === "solar_pagoda" && minDim >= 6) {
     drawSolarTerraceRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, false, wantSolar || minDim >= 8, rnd);
+    if (wantDragon && rw >= 12) drawRoofRidgeDragons(roofOut, { x: rcX - rw * 0.32, y: ry0 + 1.5 }, { x: rcX + rw * 0.32, y: ry0 + 1.5 }, { scaleCol: dragonScaleCol });
   } else if (!multiTier && rStyle === "eco_terrace" && minDim >= 6) {
     drawSolarTerraceRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, true, wantSolar, rnd);
+    if (wantDragon && rw >= 12) drawRoofRidgeDragons(roofOut, { x: rcX - rw * 0.32, y: ry0 + 1.5 }, { x: rcX + rw * 0.32, y: ry0 + 1.5 }, { scaleCol: dragonScaleCol });
   } else if (!multiTier && rStyle === "courtyard" && minDim >= 7) {
     drawCourtyardRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, wantSolar, rnd);
+    if (wantDragon && rw >= 11) drawRoofRidgeDragons(roofOut, { x: rcX - rw * 0.34, y: ry0 + 1.8 }, { x: rcX + rw * 0.34, y: ry0 + 1.8 }, { scaleCol: dragonScaleCol });
   } else if (!multiTier && rStyle === "matouqiang" && minDim >= 6) {
     drawMatouqiangRoof(roofOut, roofRings[0], rcX, rcY, rw, rh, roofCol, wantSolar, rnd);
+    if (wantDragon && Math.max(rw, rh) >= 11) {
+      const horiz = rw >= rh, hl = (horiz ? rw : rh) * 0.34;
+      drawRoofRidgeDragons(roofOut, { x: rcX - (horiz ? hl : 0), y: rcY - (horiz ? 0 : hl) }, { x: rcX + (horiz ? hl : 0), y: rcY + (horiz ? 0 : hl) }, { scaleCol: dragonScaleCol });
+    }
   } else if (multiTier) {
     // Tier 1: main sweeping pagoda eave skirt
     drawPagodaTier(roofOut, roofRings[0], rcX, rcY, roofCol, {
@@ -481,6 +500,7 @@ export function makeSinosphereExteriorSvg(seed, spec) {
     drawPagodaTier(roofOut, tier2Top, rcX, rcY - baseApex * 0.42 - drumH, roofCol, {
       eaveScale: 1.16, hornLift: hornLift * 0.85, apexH: baseApex * 0.82,
       hasFinial: !is3Tier, spireH: !is3Tier && hMeters >= 75 ? 7.5 : 0, isTieredBase: is3Tier,
+      hasDragon: !is3Tier, dragonScaleCol,
     });
     // Tier 3 crown on supertalls (110m+): 3-tier pagoda spire!
     if (is3Tier) {
@@ -500,12 +520,14 @@ export function makeSinosphereExteriorSvg(seed, spec) {
       drawPagodaTier(roofOut, tier3Top, rcX, yBase3 - drumH3, roofCol, {
         eaveScale: 1.20, hornLift: hornLift * 0.72, apexH: baseApex * 0.75,
         hasFinial: true, spireH: hMeters >= 150 ? 11.0 : 6.5, isTieredBase: false,
+        hasDragon: true, dragonScaleCol,
       });
     }
   } else {
     // Single-tier Chinese pagoda roof for imperial & cinnabar market neighborhoods
     drawPagodaTier(roofOut, roofRings[0], rcX, rcY, roofCol, {
       eaveScale: 1.11, hornLift, apexH: baseApex, hasFinial: true, spireH: 0, isTieredBase: false,
+      hasDragon: wantDragon, dragonScaleCol,
     });
     if (wantSolar && minDim >= 10) {
       drawSinosphereSolarPanels(roofOut, rcX, rcY + 1.2, rw * 0.65, rh * 0.55, roofRings, rnd);

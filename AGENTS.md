@@ -1,4 +1,4 @@
-# AGENTS.md - osm_useast
+# AGENTS.md - osm_others
 
 > Region repo for the OSM city pipeline: neighbourhood and street extracts,
 > the 3D base-tile capture, the forest + water satellite patch, and the
@@ -7,8 +7,8 @@
 
 ## What this repo is
 
-`ayeeff/osm_useast` holds one region of the OSM city pipeline:
-**189 cities** in `cities-neighborhoods.json`, each with an extract, a
+`ayeeff/osm_others` holds one region of the OSM city pipeline:
+**88 cities** in `cities-neighborhoods.json`, each with an extract, a
 bbox and a cluster.
 
 The workflow in this repo is identical to every other region repo and reads
@@ -206,10 +206,10 @@ pixel-art pass. The camera in this repo does not reproduce it.
 
 | measure | value |
 |---|---|
-| cities in the region | 189 |
-| cities with a satellite archive | 18 |
-| z14 cells across those cities | 28,544 |
-| 3D tiles (z14 + z15) | 142,720 |
+| cities in the region | 88 |
+| cities with a satellite archive | 33 |
+| z14 cells across those cities | 47,518 |
+| 3D tiles (z14 + z15) | 237,590 |
 
 The reusable-workflow calls need the callee permissions the caller does not
 grant by default. An explicit permissions block on the caller restricts the
@@ -270,22 +270,6 @@ has completed on CI yet, so the CI figure is an estimate, not a measurement.
    across repos, and say which repos were mirrored. Never land a shared fix
    in one region only.
 
-9. **Supertile bench runs are versioned globally and ledgered in
-   `D:/github/imageschedule2/AGENTS.md` Section 8** (mirrored in
-   `imageschedule/AGENTS.md`, hash-equal). `scratch/supertile-bench/out-vN-*`
-   uses one monotonic counter across all style tracks; the highest issued
-   number is `v69`, so the next run is `v70`. Never reuse a number for a second
-   folder and never cite a bare `vNN` (v47 already names two folders) - use the
-   full folder name. Allocation is forced by
-   `D:/github/imageschedule2/scripts/supertile-versions.ps1`: run
-   `-Action next -Track <track> -Slug <slug> -Note "<fix>"` to reserve the next
-   number and get the `--out-dir`; `supertile_bench.mjs` refuses any `--out-dir`
-   under a bench root holding `versions.json` unless it is that registered
-   `out-vNN-*` folder, and finalizes the ledger row automatically when
-   `report.json` is written. `-Action check` validates the registry and
-   AGENTS.md mirrors. `out-v47-cyber-contrast` is not the latest; latest cyber
-   is `out-v68-cyber-FIXED`.
-
 ## Whitebox & Linked Style PMTiles (Build vs. Update)
 
 All 5 deterministic exterior style archives (`<slug>-isometric.pmtiles`,
@@ -295,17 +279,17 @@ All 5 deterministic exterior style archives (`<slug>-isometric.pmtiles`,
 batched 1-SVG-per-cell compositing (`--concurrency 4`, zero paid APIs). Build
 and Update are split:
 
-- **Build (`.github/workflows/build-style-pmtiles.yml`)** â€” use for **first-time
+- **Build (`.github/workflows/build-style-pmtiles.yml`)** — use for **first-time
   style creation** or when changing SVG style generators/structure. Runs a full
   100%-cell sharded build via per-style builders:
   `scripts/isometric/build-isometric-pmtiles.mjs`,
   `scripts/sinosphere/build-sinosphere-pmtiles.mjs`, and
   `scripts/artstyle/build-{rainforest,magical,cyberpunk}-pmtiles.mjs`.
-- **Update (`.github/workflows/build-whitebox-pmtiles.yml` â†’
+- **Update (`.github/workflows/build-whitebox-pmtiles.yml` →
   `scripts/isometric/update-isometric-pmtiles.mjs`,
   `scripts/sinosphere/update-sinosphere-pmtiles.mjs`,
-  `scripts/artstyle/update-{rainforest,magical,cyberpunk}-pmtiles.mjs` â†’
-  `scripts/update-style-pmtiles.mjs` + `scripts/lib/whitebox_diff.mjs`)** â€” runs
+  `scripts/artstyle/update-{rainforest,magical,cyberpunk}-pmtiles.mjs` →
+  `scripts/update-style-pmtiles.mjs` + `scripts/lib/whitebox_diff.mjs`)** — runs
   automatically after every `view=topdown` whitebox rebuild (`rebuild_styles:
   true`, or `styles_only: true`). Before overwriting
   `<slug>-whitebox-topdown.pmtiles`, the whitebox builder snapshots the prior
@@ -318,10 +302,51 @@ and Update are split:
   to all cells automatically if no `prev` snapshot exists or
   `full_style_update=true`.
 - **Version Sync (`scripts/lib/style_versions.mjs` +
-  `scripts/check-style-sync.mjs`)** â€” stamps `whitebox-version` on whitebox
+  `scripts/check-style-sync.mjs`)** — stamps `whitebox-version` on whitebox
   uploads and `source-whitebox-version`, `source-whitebox-etag`, and
   `style-version` on style uploads (both R2 custom metadata and PMTiles v3 JSON
   metadata) without changing filenames. Run
   `node scripts/check-style-sync.mjs [--cities a,b] [--json]` to classify every
   `(city, style)` as `IN_SYNC`, `NEEDS_UPDATE`, `NEEDS_BUILD`, or `NO_WHITEBOX`
   via `HeadObject` in seconds.
+
+### Latest Versions & Encoding Specs (`scripts/lib/style_versions.mjs`)
+
+| Archive | Latest Version | Tile Spec | Notes |
+|---|---|---|---|
+| **Whitebox Topdown** (`<slug>-whitebox-topdown.pmtiles`) | `whitebox-topdown-v3` | z15 `512×512` WebP `q=74`, `effort=6`, SHA-256 tile dedup | Master source raster for all 5 styles; snapshots prior file to `backups/pmtiles/prev/` before upload |
+| **Isometric** (`<slug>-isometric.pmtiles`) | `isometric-v8` | z15 `384×384` WebP `q=74`, `effort=6`, SHA-256 tile dedup | Neighborhood swatches/roofs, building-use archetypes (open-air stadiums), parkland voxel trees, sidewalk trees, sunlit ground grade |
+| **Sinosphere** (`<slug>-sinosphere.pmtiles`) | `sinosphere-v8` | z15 `384×384` WebP `q=74`, `effort=6`, SHA-256 tile dedup | 6 neighborhood roof styles (`imperial`, `matouqiang`, `courtyard`, `solar_pagoda`, `eco_terrace`, `pagoda`), solar panels, all-road red lantern garlands, intersection medallions, Paifang gates, boulevard willows |
+| **Rainforest** (`<slug>-rainforest.pmtiles`) | `rainforest-v5` | z15 `384×384` WebP `q=74`, `effort=6`, SHA-256 tile dedup | Honey-timber facades, overhanging multi-layered rooftop jungle canopies, commercial solar arrays, boulevard trees, green medians, emerald-teal ground grade |
+| **Magical** (`<slug>-magical.pmtiles`) | `magical-v5` | z15 `384×384` WebP `q=74`, `effort=6`, SHA-256 tile dedup | Sunlit cream cobblestone roads, plaza fountains, oak/autumn street trees, selective landmark verdigris-copper domes, turquoise waterways |
+| **Cyberpunk** (`<slug>-cyberpunk.pmtiles`) | `cyberpunk-v5` | z15 `384×384` WebP `q=74`, `effort=6`, SHA-256 tile dedup | Nocturnal gunmetal/bioluminescent ground grade, glowing cyan/magenta lane light-trails, yellow sky-rail arterials, neon junction nodes, cyber-arenas |
+
+### Build, Update & Shared `.mjs` Scripts (Mirrored Across All 7 `osm_*` Repos + `D:\github\osm\scripts\lib`)
+
+| Role | Build Script (First-Time / Full Rebuild) | Update Script (Incremental Dirty-Cell Refresh) | SVG Generator / Core Engine |
+|---|---|---|---|
+| **Whitebox Topdown** | `scripts/build_whitebox_pmtiles.mjs` (+ `scripts/merge_whitebox_parts.mjs`) | `.github/workflows/build-whitebox-pmtiles.yml` | `scripts/lib/pmtiles_v3_spool_writer.mjs` |
+| **Isometric** | `scripts/isometric/build-isometric-pmtiles.mjs` | `scripts/isometric/update-isometric-pmtiles.mjs` | `scripts/isometric/iso-exterior-svg.mjs` |
+| **Sinosphere** | `scripts/sinosphere/build-sinosphere-pmtiles.mjs` | `scripts/sinosphere/update-sinosphere-pmtiles.mjs` | `scripts/sinosphere/sinosphere-exterior-svg.mjs`, `sinosphere-paifang-svg.mjs`, `sinosphere-road-motifs-svg.mjs` |
+| **Rainforest** | `scripts/artstyle/build-rainforest-pmtiles.mjs` | `scripts/artstyle/update-rainforest-pmtiles.mjs` | `scripts/artstyle/rainforest-exterior-svg.mjs` (`build-artstyle-pmtiles.mjs`) |
+| **Magical** | `scripts/artstyle/build-magical-pmtiles.mjs` | `scripts/artstyle/update-magical-pmtiles.mjs` | `scripts/artstyle/magical-exterior-svg.mjs` (`build-artstyle-pmtiles.mjs`) |
+| **Cyberpunk** | `scripts/artstyle/build-cyberpunk-pmtiles.mjs` | `scripts/artstyle/update-cyberpunk-pmtiles.mjs` | `scripts/artstyle/cyberpunk-exterior-svg.mjs` (`build-artstyle-pmtiles.mjs`) |
+| **Shared Orchestrator & Libs** | `.github/workflows/build-style-pmtiles.yml` | `scripts/update-style-pmtiles.mjs`, `scripts/check-style-sync.mjs` | `scripts/lib/style_versions.mjs`, `whitebox_diff.mjs`, `neighborhood_themes.mjs`, `building_use.mjs`, `style_ground_grade.mjs`, `style_road_motifs_svg.mjs` |
+
+**Dispatch command template (any city/batch in its region repo):**
+```powershell
+gh workflow run build-style-pmtiles.yml --repo ayeeff/<osm_region> -f cities="<slug1,slug2>" -f styles="isometric,sinosphere,rainforest,magical,cyberpunk" -f shards=8 -f quality=74
+```
+
+### Whitebox PMTiles Inventory in R2 `globe` (182 Cities Total: 3 Styled on Latest Pipeline, 179 To Be Styled)
+
+- **Styled on latest versioned 5-style pipeline (3):** `london` (`osm_eu`), `melbourne` (`osm_others`), `newyork` (`osm_useast`).
+- **Whitebox-topdown PMTiles to be styled / upgraded to latest 5-style pipeline (179):**
+
+- **`osm_eastasia` (40 to style / 40 total)**: anyang, beijing, changsha, chengdu, chongqing, dalian, dongguan, foshan, fukuoka, fuzhou, guangzhou, hangzhou, harbin, hefei, hongkong, huizhou, kaohsiung, kyoto, nagoya, nanjing, ningbo, osaka, pyongyang, qingdao, sapporo, seoul, shanghai, shenyang, shenzhen, suzhou, taichung, taipei, tianjin, tokyo, urumqi, wuhan, wuxi, xian, zhaoqing, zhengzhou
+- **`osm_eu` (36 to style / 37 total)** *(styled: `london`)*: amsterdam, athens, barcelona, belgrade, berlin, brussels, bucharest, budapest, copenhagen, dublin, edinburgh, florence, frankfurt, geneva, hamburg, helsinki, kyiv, lisbon, lyon, madrid, manchester, marseille, milan, moscow, munich, oslo, paris, prague, reykjavik, rome, saintpetersburg, stockholm, venice, vienna, warsaw, zurich
+- **`osm_mena` (20 to style / 20 total)**: abidjan, addisababa, alexandria, ankara, baghdad, bamako, cairo, casablanca, daressalaam, doha, dubai, istanbul, jeddah, johannesburg, khartoum, kinshasa, lagos, nairobi, riyadh, tehran
+- **`osm_others` (32 to style / 33 total)** *(styled: `melbourne`)*: adelaide, ahmedabad, auckland, bangalore, bangkok, brisbane, chennai, colombo, delhi, dhaka, hanoi, hochiminh, hyderabad, jakarta, kabul, karachi, kathmandu, kolkata, kualalumpur, lahore, manila, mumbai, perth, phnompenh, pune, singapore, surabaya, surat, sydney, tashkent, wellington, yangon
+- **`osm_theamericas` (16 to style / 16 total)**: belohorizonte, bogota, buenosaires, calgary, guadalajara, lima, mexicocity, monterrey, montreal, ottawa, puebla, riodejaneiro, santiago, saopaulo, toronto, vancouver
+- **`osm_useast` (16 to style / 17 total)** *(styled: `newyork`)*: atlanta, baltimore, boston, charlotte, chicago, detroit, fortlauderdale, miami, minneapolis, naples, nashville, orlando, philadelphia, pittsburgh, tampa, washingtondc
+- **`osm_uswest` (19 to style / 19 total)**: austin, dallas, denver, honolulu, houston, lasvegas, losangeles, mesa, neworleans, phoenix, portland, riverside, saltlakecity, sanantonio, sanbernardino, sandiego, sanfrancisco, seattle, tacoma

@@ -3,6 +3,7 @@
 // thousands of tiles (an in-memory tile array would hold several GB).
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { zxyToTileId } from "pmtiles";
 
@@ -69,13 +70,22 @@ export class PmtilesSpoolWriter {
     this.spoolPath = spoolPath;
     this.fd = fs.openSync(spoolPath, "w");
     this.entries = [];
+    this.byHash = new Map();
     this.spoolOffset = 0;
   }
 
   add(z, x, y, data) {
     if (!data || !data.length) throw new Error("empty tile data");
+    const hash = createHash("sha256").update(data).digest("base64");
+    const hit = this.byHash.get(hash);
+    if (hit) {
+      this.entries.push({ tileId: zxyToTileId(z, x, y), spoolOffset: hit.spoolOffset, length: hit.length });
+      return;
+    }
+    const spoolOffset = this.spoolOffset;
     writeAll(this.fd, data);
-    this.entries.push({ tileId: zxyToTileId(z, x, y), spoolOffset: this.spoolOffset, length: data.length });
+    this.byHash.set(hash, { spoolOffset, length: data.length });
+    this.entries.push({ tileId: zxyToTileId(z, x, y), spoolOffset, length: data.length });
     this.spoolOffset += data.length;
   }
 
@@ -83,10 +93,17 @@ export class PmtilesSpoolWriter {
     if (this.fd !== null) { fs.closeSync(this.fd); this.fd = null; }
     const sorted = this.entries.slice().sort((a, b) => a.tileId - b.tileId);
     let dataOffset = 0;
+    const seenSpool = new Map();
+    const uniqueWrites = [];
     const entries = sorted.map((e) => {
-      const o = { tileId: e.tileId, runLength: 1, offset: dataOffset, length: e.length, spoolOffset: e.spoolOffset };
-      dataOffset += e.length;
-      return o;
+      let off = seenSpool.get(e.spoolOffset);
+      if (off === undefined) {
+        off = dataOffset;
+        seenSpool.set(e.spoolOffset, off);
+        uniqueWrites.push({ spoolOffset: e.spoolOffset, length: e.length });
+        dataOffset += e.length;
+      }
+      return { tileId: e.tileId, runLength: 1, offset: off, length: e.length, spoolOffset: e.spoolOffset };
     });
     const metaGz = gzipSync(Buffer.from(JSON.stringify(opts.metadata || {}), "utf8"));
     const { rootGz, leafGzs } = buildDirectories(entries);
@@ -112,7 +129,7 @@ export class PmtilesSpoolWriter {
     writeUint64LE(view, 64, dataOffset);
     writeUint64LE(view, 72, entries.length);
     writeUint64LE(view, 80, entries.length);
-    writeUint64LE(view, 88, entries.length);
+    writeUint64LE(view, 88, uniqueWrites.length);
     view.setUint8(96, 1);
     view.setUint8(97, 2);
     view.setUint8(98, 1);
@@ -135,7 +152,7 @@ export class PmtilesSpoolWriter {
       for (const leaf of leafGzs) writeAll(fd, leaf);
       writeAll(fd, metaGz);
       const chunk = Buffer.allocUnsafe(4 * 1024 * 1024);
-      for (const e of entries) {
+      for (const e of uniqueWrites) {
         let remaining = e.length, srcOff = e.spoolOffset;
         while (remaining > 0) {
           const want = Math.min(chunk.length, remaining);
@@ -149,6 +166,6 @@ export class PmtilesSpoolWriter {
       fs.closeSync(fd);
       fs.closeSync(fdIn);
     }
-    return { numTiles: entries.length, numLeaves: leafGzs.length, rootBytes: rootGz.length, dataBytes: dataOffset };
+    return { numTiles: entries.length, uniqueTiles: uniqueWrites.length, numLeaves: leafGzs.length, rootBytes: rootGz.length, dataBytes: dataOffset };
   }
 }

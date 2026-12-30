@@ -1,6 +1,7 @@
 // scripts/lib/whitebox_diff.mjs
 // Fast PMTiles v3 tile-table reader and per-z14-cell byte diff for incremental style updates.
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { PMTiles, tileIdToZxy, zxyToTileId } from "pmtiles";
 
@@ -138,11 +139,35 @@ export async function diffWhiteboxCells(prevPath, currPath) {
 }
 
 export function writePmtilesV3(outPath, srcH, entries, meta) {
+  // Content-hash deduplication: identical tiles (e.g. pure water / empty fringe) share one offset
+  const fdMap = new Map();
+  const getFd = (p) => { if (!fdMap.has(p)) fdMap.set(p, fs.openSync(p, "r")); return fdMap.get(p); };
+  let buf = Buffer.alloc(1 << 20);
+  const byHash = new Map();
+  const uniqueWrites = [];
+  let tileBytes = 0, rawBytes = 0;
+  const dedupEntries = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.length > buf.length) buf = Buffer.alloc(e.length);
+    const n = fs.readSync(getFd(e.file), buf, 0, e.length, e.srcOffset);
+    if (n !== e.length) throw new Error(`short read ${n} != ${e.length}`);
+    rawBytes += e.length;
+    const hash = createHash("sha256").update(buf.subarray(0, n)).digest("base64");
+    let off = byHash.get(hash);
+    if (off === undefined) {
+      off = tileBytes;
+      byHash.set(hash, off);
+      uniqueWrites.push(e);
+      tileBytes += e.length;
+    }
+    dedupEntries[i] = { tileId: e.tileId, offset: off, length: e.length, runLength: 1 };
+  }
+
   const LEAF = 1500, leaves = [], rootEntries = [];
-  let leafOff = 0, tileBytes = 0;
-  for (const e of entries) tileBytes += e.length;
-  for (let i = 0; i < entries.length; i += LEAF) {
-    const chunk = entries.slice(i, i + LEAF).map(e => ({ tileId: e.tileId, offset: e.offset, length: e.length, runLength: 1 }));
+  let leafOff = 0;
+  for (let i = 0; i < dedupEntries.length; i += LEAF) {
+    const chunk = dedupEntries.slice(i, i + LEAF);
     const gz = gzipSync(serializeDirectory(chunk), { level: 9 });
     rootEntries.push({ tileId: chunk[0].tileId, offset: leafOff, length: gz.length, runLength: 0 });
     leafOff += gz.length;
@@ -157,7 +182,7 @@ export function writePmtilesV3(outPath, srcH, entries, meta) {
   const rootOffset = 127, metaOffset = rootOffset + rootGz.length, leafOffset = metaOffset + metaGz.length, tileOffset = leafOffset + leafOff;
   w64(8, rootOffset); w64(16, rootGz.length); w64(24, metaOffset); w64(32, metaGz.length);
   w64(40, leafOffset); w64(48, leafOff); w64(56, tileOffset); w64(64, tileBytes);
-  w64(72, entries.length); w64(80, entries.length); w64(88, entries.length);
+  w64(72, dedupEntries.length); w64(80, dedupEntries.length); w64(88, uniqueWrites.length);
   header.writeUInt8(1, 96); header.writeUInt8(2, 97); header.writeUInt8(1, 98); header.writeUInt8(4, 99);
   header.writeUInt8(srcH.minZoom, 100); header.writeUInt8(srcH.maxZoom, 101);
   header.writeInt32LE(Math.round(srcH.minLon * 1e7), 102); header.writeInt32LE(Math.round(srcH.minLat * 1e7), 106);
@@ -169,10 +194,7 @@ export function writePmtilesV3(outPath, srcH, entries, meta) {
   fs.writeSync(outFd, header); fs.writeSync(outFd, rootGz); fs.writeSync(outFd, metaGz);
   for (const l of leaves) fs.writeSync(outFd, l);
 
-  const fdMap = new Map();
-  const getFd = (p) => { if (!fdMap.has(p)) fdMap.set(p, fs.openSync(p, "r")); return fdMap.get(p); };
-  let buf = Buffer.alloc(1 << 20);
-  for (const e of entries) {
+  for (const e of uniqueWrites) {
     if (e.length > buf.length) buf = Buffer.alloc(e.length);
     const n = fs.readSync(getFd(e.file), buf, 0, e.length, e.srcOffset);
     if (n !== e.length) throw new Error(`short read ${n} != ${e.length}`);
@@ -180,4 +202,5 @@ export function writePmtilesV3(outPath, srcH, entries, meta) {
   }
   fs.closeSync(outFd);
   for (const fd of fdMap.values()) fs.closeSync(fd);
+  return { totalTiles: dedupEntries.length, uniqueTiles: uniqueWrites.length, tileBytes, savedBytes: rawBytes - tileBytes };
 }

@@ -23,7 +23,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 function parseArgs(argv) {
   const a = {
     mode: "", slug: "", style: "", styles: "", part: 0, parts: 4,
-    runId: `upd-${Date.now()}`, seed: 11, quality: 84, concurrency: 4, full: false,
+    runId: `upd-${Date.now()}`, seed: 11, quality: 74, concurrency: 4, full: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
@@ -38,7 +38,7 @@ function parseArgs(argv) {
     else if (k === "--parts") { a.parts = Math.max(1, Number(v) || 4); i++; }
     else if (k === "--run-id") { a.runId = String(v); i++; }
     else if (k === "--seed") { a.seed = Number(v) || 11; i++; }
-    else if (k === "--quality") { a.quality = Number(v) || 84; i++; }
+    else if (k === "--quality") { a.quality = Number(v) || 74; i++; }
     else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
     else if (k === "--full") a.full = true;
   }

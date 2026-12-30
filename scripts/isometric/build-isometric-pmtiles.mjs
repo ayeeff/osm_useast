@@ -22,12 +22,13 @@ import { makeParklandVoxelTreesSvg } from "./iso-voxel-decor.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
+import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 84, worker: false, assemble: false, chunk: 3, concurrency: 4, cellsFile: "", shardKey: "" };
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, concurrency: 4, cellsFile: "", shardKey: "" };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -36,6 +37,7 @@ function parseArgs(argv) {
     else if (k === "--run-id") { a.runId = v; i++; }
     else if (k === "--seed") { a.seed = Number(v); i++; }
     else if (k === "--quality") { a.quality = Number(v); i++; }
+    else if (k === "--tile-size") { a.tileSize = Math.max(256, Math.min(512, Number(v) || 384)); i++; }
     else if (k === "--chunk") { a.chunk = Number(v); i++; }
     else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
     else if (k === "--cells-file") { a.cellsFile = v; i++; }
@@ -536,7 +538,9 @@ async function runWorker(A) {
       const encoded = await Promise.all(srcTiles.map(async (t) => {
         const tbuf = Buffer.alloc(512 * 512 * 3);
         for (let yy = 0; yy < 512; yy++) compBase.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
-        const webp = await sharp(tbuf, { raw: { width: 512, height: 512, channels: 3 } }).webp({ quality: A.quality, effort: 4 }).toBuffer();
+        let img = sharp(tbuf, { raw: { width: 512, height: 512, channels: 3 } });
+        if (A.tileSize < 512) img = img.resize(A.tileSize, A.tileSize);
+        const webp = await img.webp({ quality: A.quality, effort: 6 }).toBuffer();
         return { x: t.x, y: t.y, webp };
       }));
       for (const e of encoded) appendTile(e.x, e.y, e.webp);
@@ -618,18 +622,7 @@ async function runAssemble(A) {
   if (missing.length > 0) throw new Error(`Missing ${missing.length} z15 tiles (e.g. ${missing[0].join("/")})`);
 
   const sorted = [...tileIndex.values()].sort((a, b) => a.tileId - b.tileId);
-  let off = 0;
-  const entries = sorted.map(t => { const e = { tileId: t.tileId, offset: off, length: t.length, runLength: 1, file: t.file, srcOffset: t.offset }; off += t.length; return e; });
-
-  const LEAF = 1500, leaves = [], rootEntries = [];
-  let leafOff = 0;
-  for (let i = 0; i < entries.length; i += LEAF) {
-    const chunk = entries.slice(i, i + LEAF).map(e => ({ tileId: e.tileId, offset: e.offset, length: e.length, runLength: 1 }));
-    const gz = gzipSync(serializeDirectory(chunk), { level: 9 });
-    rootEntries.push({ tileId: chunk[0].tileId, offset: leafOff, length: gz.length, runLength: 0 });
-    leafOff += gz.length; leaves.push(gz);
-  }
-  const rootGz = gzipSync(serializeDirectory(rootEntries), { level: 9 });
+  const entries = sorted.map(t => ({ tileId: t.tileId, length: t.length, file: t.file, srcOffset: t.offset }));
   const meta = {
     name: `${A.slug}-isometric`, format: "webp", type: "baselayer",
     minzoom: String(srcH.minZoom), maxzoom: String(srcH.maxZoom),
@@ -639,39 +632,9 @@ async function runAssemble(A) {
     source_whitebox_etag: wbStamp.etag,
     description: `${A.slug}-whitebox-topdown re-skinned in isometric.nyc 48-color SVG palette with isometric pitched roofs (ridges, shingle seams, dormers, chimneys) on non-skyscrapers (<35m) and flat parapet/penthouse roofs on tall towers (seed ${A.seed})`,
   };
-  const metaGz = gzipSync(Buffer.from(JSON.stringify(meta)), { level: 9 });
-
   const outPath = path.join(tmpDir, `${A.slug}-isometric.pmtiles`);
-  const header = Buffer.alloc(127);
-  header.write("PMTiles", 0, "ascii"); header.writeUInt8(3, 7);
-  const w64 = (o2, v) => { header.writeUInt32LE(v >>> 0, o2); header.writeUInt32LE(Math.floor(v / 4294967296) >>> 0, o2 + 4); };
-  const rootOffset = 127, metaOffset = rootOffset + rootGz.length, leafOffset = metaOffset + metaGz.length, tileOffset = leafOffset + leafOff;
-  w64(8, rootOffset); w64(16, rootGz.length); w64(24, metaOffset); w64(32, metaGz.length);
-  w64(40, leafOffset); w64(48, leafOff); w64(56, tileOffset); w64(64, off);
-  w64(72, entries.length); w64(80, entries.length); w64(88, entries.length);
-  header.writeUInt8(1, 96); header.writeUInt8(2, 97); header.writeUInt8(1, 98); header.writeUInt8(4, 99);
-  header.writeUInt8(srcH.minZoom, 100); header.writeUInt8(srcH.maxZoom, 101);
-  header.writeInt32LE(Math.round(srcH.minLon * 1e7), 102); header.writeInt32LE(Math.round(srcH.minLat * 1e7), 106);
-  header.writeInt32LE(Math.round(srcH.maxLon * 1e7), 110); header.writeInt32LE(Math.round(srcH.maxLat * 1e7), 114);
-  header.writeUInt8(srcH.centerZoom || 15, 118);
-  header.writeInt32LE(Math.round(srcH.centerLon * 1e7), 119); header.writeInt32LE(Math.round(srcH.centerLat * 1e7), 123);
-
-  const outFd = fs.openSync(outPath, "w");
-  fs.writeSync(outFd, header); fs.writeSync(outFd, rootGz); fs.writeSync(outFd, metaGz);
-  for (const l of leaves) fs.writeSync(outFd, l);
-
-  const fdMap = new Map();
-  const getFd = (p) => { if (!fdMap.has(p)) fdMap.set(p, fs.openSync(p, "r")); return fdMap.get(p); };
-  let buf = Buffer.alloc(1 << 20);
-  for (const e of entries) {
-    if (e.length > buf.length) buf = Buffer.alloc(e.length);
-    const n = fs.readSync(getFd(e.file), buf, 0, e.length, e.srcOffset);
-    if (n !== e.length) throw new Error(`short read ${n} != ${e.length}`);
-    fs.writeSync(outFd, buf, 0, n);
-  }
-  fs.closeSync(outFd);
-  for (const fd of fdMap.values()) fs.closeSync(fd);
-  console.log(`[assemble] wrote ${outPath} (${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${entries.length} tiles)`);
+  const dStats = writePmtilesV3(outPath, srcH, entries, meta);
+  console.log(`[assemble] wrote ${outPath} (${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${dStats.totalTiles} tiles, ${dStats.uniqueTiles} unique, dedup saved ${(dStats.savedBytes / 1e6).toFixed(1)} MB)`);
 
   // Verify assembled PMTiles
   const vSrc = new FdSource(outPath);

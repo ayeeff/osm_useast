@@ -30,7 +30,7 @@ on:
       quality:
         description: "WebP tile quality (1-100)"
         required: false
-        default: "84"
+        default: "74"
         type: string
       concurrency:
         description: "Concurrent z14 cells per worker"

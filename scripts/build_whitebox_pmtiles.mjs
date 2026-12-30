@@ -51,19 +51,19 @@ const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 24 });
 
 function parseArgs(argv) {
   const out = {
-    city: "", workDir: "work/whitebox", concurrency: 6, quality: 82, gap: 2.2,
+    city: "", workDir: "work/whitebox", concurrency: 6, quality: 74, gap: 2.2,
     upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", satellite: "", localBuildings: "",
     overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
     view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
     wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22, look: "v2",
-    rebuildStyles: false, styleParts: 4, styleSeed: 11, styleQuality: 84,
+    rebuildStyles: false, styleParts: 4, styleSeed: 11, styleQuality: 74,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--city") out.city = argv[++i];
     else if (a === "--work-dir") out.workDir = argv[++i];
     else if (a === "--concurrency") out.concurrency = Math.max(1, Number(argv[++i]) || 6);
-    else if (a === "--quality") out.quality = Math.max(40, Math.min(100, Number(argv[++i]) || 82));
+    else if (a === "--quality") out.quality = Math.max(40, Math.min(100, Number(argv[++i]) || 74));
     else if (a === "--gap") out.gap = Math.max(0, Number(argv[++i]));
     else if (a === "--upload") out.upload = true;
     else if (a === "--force") out.force = true;
@@ -88,7 +88,7 @@ function parseArgs(argv) {
     else if (a === "--rebuild-styles") out.rebuildStyles = true;
     else if (a === "--style-parts") out.styleParts = Math.max(1, Number(argv[++i]) || 4);
     else if (a === "--style-seed") out.styleSeed = Number(argv[++i]) || 11;
-    else if (a === "--style-quality") out.styleQuality = Math.max(40, Math.min(100, Number(argv[++i]) || 84));
+    else if (a === "--style-quality") out.styleQuality = Math.max(40, Math.min(100, Number(argv[++i]) || 74));
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (out.parts > 1 && !(out.partIndex >= 0 && out.partIndex < out.parts)) throw new Error("--parts N requires --part-index 0..N-1");
@@ -1358,7 +1358,7 @@ async function worker() {
     for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
       const buf = await sharp(res.raw1024, { raw: { width: 1024, height: 1024, channels: 3 } })
         .extract({ left: qx * 512, top: qy * 512, width: 512, height: 512 })
-        .webp({ quality: args.quality }).toBuffer();
+        .webp({ quality: args.quality, effort: 6 }).toBuffer();
       spool.add(15, x14 * 2 + qx, y14 * 2 + qy, buf);
     }
     if (WB_PROFILE) profAdd("cell.webpEncode4", tnow() - tEnc0);
@@ -1400,7 +1400,7 @@ const res = spool.finalize(outPath, {
     source: `data/${CITY}-2d/${CITY}-proxyinput.pmtiles`,
   },
 });
-console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${res.numTiles} tiles, ${res.numLeaves} leaves, root ${res.rootBytes} B`);
+console.log(`WROTE ${outPath}: ${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${res.numTiles} tiles (${res.uniqueTiles} unique), ${res.numLeaves} leaves, root ${res.rootBytes} B`);
 
 // quick self-verify: reopen archive, read header + a few tiles
 {

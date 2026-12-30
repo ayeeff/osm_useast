@@ -129,17 +129,17 @@ export const STYLE_DISTRICT_THEMES = {
       roofs: ["#d99b38", "#e5b24c", "#c4842a", "#b87424"],
     },
     {
-      id: "jiangnan_ink", roofStyle: "gable",
+      id: "jiangnan_ink", roofStyle: "matouqiang",
       walls: ["#eeeae0", "#e2ddd1", "#d6d1c4", "#f4f1e8", "#ccc6b8"],
       roofs: ["#343c47", "#46505c", "#2a313b", "#56616e"],
     },
     {
-      id: "jade_palace", roofStyle: "pagoda",
+      id: "jade_palace", roofStyle: "solar_pagoda",
       walls: ["#e4dec8", "#d3d7c3", "#ebe6d4", "#c5ccb4", "#dcd6be"],
       roofs: ["#337a65", "#43947b", "#276150", "#58a88e"],
     },
     {
-      id: "qing_indigo", roofStyle: "hip",
+      id: "qing_indigo", roofStyle: "courtyard",
       walls: ["#d2d6dc", "#c3c9d1", "#e0e3e8", "#b4bcc7", "#cfd4db"],
       roofs: ["#2b456e", "#38588a", "#213657", "#486b9e"],
     },
@@ -149,7 +149,7 @@ export const STYLE_DISTRICT_THEMES = {
       roofs: ["#8c2e28", "#a63a32", "#702420", "#b84b3c"],
     },
     {
-      id: "bamboo_courtyard", roofStyle: "gable",
+      id: "bamboo_courtyard", roofStyle: "eco_terrace",
       walls: ["#d9c59e", "#e6d6b5", "#c8b288", "#d1c2a0", "#bfa678"],
       roofs: ["#4e5e41", "#607350", "#3d4a33", "#71855e"],
     },

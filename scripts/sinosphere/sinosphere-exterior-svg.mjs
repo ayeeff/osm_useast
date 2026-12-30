@@ -230,6 +230,80 @@ function drawPagodaTier(out, ring, rcX, rcY, roofCol, opts) {
   }
 }
 
+// Draw sleek photovoltaic solar panel array integrated into Sinosphere roofs (deep sapphire cells, gold/ivory grid)
+function drawSinosphereSolarPanels(out, rcX, rcY, rw, rh, roofRings, rnd) {
+  const minDim = Math.min(rw, rh);
+  if (minDim < 7) return;
+  const sw = clamp(rw * 0.44, 4.2, 16.5);
+  const sh = clamp(rh * 0.38, 3.4, 13.0);
+  const sx = rcX - sw * 0.5, sy = rcY - sh * 0.5;
+  out.push('<rect x="' + f1(sx) + '" y="' + f1(sy) + '" width="' + f1(sw) + '" height="' + f1(sh) + '" fill="#21466e" stroke="' + S.ink + '" stroke-width="0.65"/>');
+  out.push('<rect x="' + f1(sx + 0.4) + '" y="' + f1(sy + 0.4) + '" width="' + f1(Math.max(1, sw - 0.8)) + '" height="' + f1(Math.max(1, sh - 0.8)) + '" fill="none" stroke="' + S.gold + '" stroke-opacity="0.72" stroke-width="0.45"/>');
+  const cols = sw >= 10 ? 3 : 2, rows = sh >= 8 ? 3 : 2;
+  let gd = "";
+  for (let c = 1; c < cols; c++) { const x = sx + (sw * c) / cols; gd += "M" + f1(x) + "," + f1(sy) + "L" + f1(x) + "," + f1(sy + sh); }
+  for (let r = 1; r < rows; r++) { const y = sy + (sh * r) / rows; gd += "M" + f1(sx) + "," + f1(y) + "L" + f1(sx + sw) + "," + f1(y); }
+  out.push('<path d="' + gd + '" stroke="' + S.cream + '" stroke-opacity="0.62" stroke-width="0.4"/>');
+}
+
+// Huizhou / Jiangnan horse-head stepped gable wall roof (粉墙黛瓦 马头墙)
+function drawMatouqiangRoof(out, ring, rcX, rcY, rw, rh, roofCol, hasSolar, rnd) {
+  const horiz = rw >= rh;
+  const inset = ring.map(p => ({ x: rcX + (p.x - rcX) * 0.86, y: rcY + (p.y - rcY) * 0.86 }));
+  out.push('<path d="' + polyD(ring) + '" fill="' + S.cream + '" stroke="' + S.ink + '" stroke-width="0.85" stroke-linejoin="round"/>');
+  out.push('<path d="' + polyD(inset) + '" fill="' + roofCol + '" stroke="' + S.ink + '" stroke-width="0.65" stroke-linejoin="round"/>');
+  // Crisp white stepped gable end-caps (马头墙) + charcoal ridge line
+  const half = (horiz ? rw : rh) * 0.36;
+  const ax = horiz ? rcX - half : rcX, ay = horiz ? rcY : rcY - half;
+  const bx = horiz ? rcX + half : rcX, by = horiz ? rcY : rcY + half;
+  out.push('<path d="M' + f1(ax) + "," + f1(ay) + "L" + f1(bx) + "," + f1(by) + '" stroke="' + S.cream + '" stroke-width="1.2" stroke-linecap="round"/>');
+  // Stepped white parapet caps at both ends
+  const capW = clamp(Math.min(rw, rh) * 0.36, 2.4, 7.0);
+  if (horiz) {
+    out.push('<path d="M' + f1(ax) + "," + f1(ay - capW) + "L" + f1(ax) + "," + f1(ay + capW) + "M" + f1(bx) + "," + f1(by - capW) + "L" + f1(bx) + "," + f1(by + capW) + '" stroke="' + S.ink + '" stroke-width="2.1" stroke-linecap="square"/>');
+    out.push('<path d="M' + f1(ax) + "," + f1(ay - capW) + "L" + f1(ax) + "," + f1(ay + capW) + "M" + f1(bx) + "," + f1(by - capW) + "L" + f1(bx) + "," + f1(by + capW) + '" stroke="' + S.ivory + '" stroke-width="1.2" stroke-linecap="square"/>');
+  } else {
+    out.push('<path d="M' + f1(ax - capW) + "," + f1(ay) + "L" + f1(ax + capW) + "," + f1(ay) + "M" + f1(bx - capW) + "," + f1(by) + "L" + f1(bx + capW) + "," + f1(by) + '" stroke="' + S.ink + '" stroke-width="2.1" stroke-linecap="square"/>');
+    out.push('<path d="M' + f1(ax - capW) + "," + f1(ay) + "L" + f1(ax + capW) + "," + f1(ay) + "M" + f1(bx - capW) + "," + f1(by) + "L" + f1(bx + capW) + "," + f1(by) + '" stroke="' + S.ivory + '" stroke-width="1.2" stroke-linecap="square"/>');
+  }
+  if (hasSolar) drawSinosphereSolarPanels(out, rcX, rcY, rw * 0.85, rh * 0.85, [ring], rnd);
+}
+
+// Beijing Siheyuan courtyard roof (四合院): tiled outer eaves framing a sunken stone & bonsai inner courtyard
+function drawCourtyardRoof(out, roofRings, rcX, rcY, rw, rh, roofCol, hasSolar, rnd) {
+  const outer = roofRings[0];
+  const inner = outer.map(p => ({ x: rcX + (p.x - rcX) * 0.56, y: rcY + (p.y - rcY) * 0.56 }));
+  out.push('<path d="' + ringsD(roofRings) + '" fill="' + roofCol + '" fill-rule="evenodd" stroke="' + S.ink + '" stroke-width="0.9" stroke-linejoin="round"/>');
+  out.push('<path d="' + polyD(inner) + '" fill="' + S.parchment + '" stroke="' + S.lacquer + '" stroke-width="0.9" stroke-linejoin="round"/>');
+  if (hasSolar) {
+    drawSinosphereSolarPanels(out, rcX, rcY, rw * 0.72, rh * 0.72, roofRings, rnd);
+  } else if (Math.min(rw, rh) >= 8) {
+    // Mini courtyard jade cypress tree or koi basin
+    const tr = clamp(Math.min(rw, rh) * 0.13, 1.5, 4.0);
+    out.push('<circle cx="' + f1(rcX) + '" cy="' + f1(rcY) + '" r="' + f1(tr) + '" fill="' + S.leafEmerald + '" stroke="' + S.ink + '" stroke-width="0.45"/>');
+    out.push('<circle cx="' + f1(rcX - tr * 0.25) + '" cy="' + f1(rcY - tr * 0.25) + '" r="' + f1(tr * 0.42) + '" fill="' + S.leafBright + '"/>');
+  }
+}
+
+// Neo-Chinese Solar Pagoda / Eco-Terrace roof: glazed cornice rim + PV solar panel array + jade planters
+function drawSolarTerraceRoof(out, roofRings, rcX, rcY, rw, rh, roofCol, isEco, hasSolar, rnd) {
+  const outer = roofRings[0];
+  const inset = outer.map(p => ({ x: rcX + (p.x - rcX) * 0.80, y: rcY + (p.y - rcY) * 0.80 }));
+  out.push('<path d="' + ringsD(roofRings) + '" fill="' + roofCol + '" fill-rule="evenodd" stroke="' + S.ink + '" stroke-width="0.9" stroke-linejoin="round"/>');
+  out.push('<path d="' + polyD(inset) + '" fill="' + (isEco ? S.leafOlive : S.sandLight) + '" stroke="' + (isEco ? S.leafDeep : S.brass) + '" stroke-width="0.75" stroke-linejoin="round"/>');
+  if (hasSolar) drawSinosphereSolarPanels(out, rcX, rcY, rw * 0.92, rh * 0.92, roofRings, rnd);
+  else if (isEco && Math.min(rw, rh) >= 7) {
+    const tr = clamp(Math.min(rw, rh) * 0.18, 1.6, 4.8);
+    out.push('<circle cx="' + f1(rcX) + '" cy="' + f1(rcY) + '" r="' + f1(tr) + '" fill="' + S.leafEmerald + '" stroke="' + S.ink + '" stroke-width="0.5"/>');
+  }
+  // Subtle upturned corner accent dots (flying eave tips)
+  if (outer.length <= 8 && Math.min(rw, rh) >= 7) {
+    for (let i = 0; i < outer.length; i++) {
+      out.push('<circle cx="' + f1(outer[i].x) + '" cy="' + f1(outer[i].y) + '" r="0.85" fill="' + S.goldLight + '" stroke="' + S.ink + '" stroke-width="0.35"/>');
+    }
+  }
+}
+
 export function makeSinosphereExteriorSvg(seed, spec) {
   const rnd = mulberry32((Math.imul(((seed >>> 0) || 1), 2654435761)) >>> 0);
   const W = spec.w, H = spec.h, ox = spec.ox, oy = spec.oy;
@@ -353,11 +427,19 @@ export function makeSinosphereExteriorSvg(seed, spec) {
     }
   }
 
-  // ---- Chinese Pagoda Roof System (all buildings get curved pagoda roofs; tall towers get multi-tier pagoda crowns!) ----
+  // ---- Neighborhood-Differentiated Sinosphere Roof System + Integrated Solar Panels ----
   const rcX = cx + rdx, rcY = cy + rdy;
   const minDim = Math.min(rw, rh);
   const baseApex = clamp(minDim * 0.28, 3.0, 11.5);
   const hornLift = clamp(minDim * 0.14, 1.2, 4.2);
+  const rStyle = theme?.roofStyle || "pagoda";
+
+  const solarChance = rStyle === "solar_pagoda" ? 0.88
+    : rStyle === "eco_terrace" ? 0.72
+    : rStyle === "matouqiang" ? 0.45
+    : rStyle === "courtyard" ? 0.42
+    : use === "commercial" ? 0.65 : 0.22;
+  const wantSolar = minDim >= 7 && areaPx >= 75 && rnd() < solarChance;
 
   // Tall buildings / commercial halls get a 2-tier or 3-tier stacked Chinese pagoda roof crown;
   // sporting grandstands render as open-air stadium bowls (NO pagoda roof!); retail gets market skylight roofs.
@@ -367,6 +449,14 @@ export function makeSinosphereExteriorSvg(seed, spec) {
   } else if (use === "retail" && minDim >= 8 && areaPx >= 100) {
     roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + roofCol + '" fill-rule="evenodd" stroke="' + S.lacquer + '" stroke-width="1.1"/>');
     drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, S.cream, S.jadeWater, S.ink);
+  } else if (!multiTier && rStyle === "solar_pagoda" && minDim >= 6) {
+    drawSolarTerraceRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, false, wantSolar || minDim >= 8, rnd);
+  } else if (!multiTier && rStyle === "eco_terrace" && minDim >= 6) {
+    drawSolarTerraceRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, true, wantSolar, rnd);
+  } else if (!multiTier && rStyle === "courtyard" && minDim >= 7) {
+    drawCourtyardRoof(roofOut, roofRings, rcX, rcY, rw, rh, roofCol, wantSolar, rnd);
+  } else if (!multiTier && rStyle === "matouqiang" && minDim >= 6) {
+    drawMatouqiangRoof(roofOut, roofRings[0], rcX, rcY, rw, rh, roofCol, wantSolar, rnd);
   } else if (multiTier) {
     // Tier 1: main sweeping pagoda eave skirt
     drawPagodaTier(roofOut, roofRings[0], rcX, rcY, roofCol, {
@@ -413,10 +503,13 @@ export function makeSinosphereExteriorSvg(seed, spec) {
       });
     }
   } else {
-    // Single-tier Chinese pagoda roof for all standard/low-rise buildings
+    // Single-tier Chinese pagoda roof for imperial & cinnabar market neighborhoods
     drawPagodaTier(roofOut, roofRings[0], rcX, rcY, roofCol, {
       eaveScale: 1.11, hornLift, apexH: baseApex, hasFinial: true, spireH: 0, isTieredBase: false,
     });
+    if (wantSolar && minDim >= 10) {
+      drawSinosphereSolarPanels(roofOut, rcX, rcY + 1.2, rw * 0.65, rh * 0.55, roofRings, rnd);
+    }
   }
 
   // ---- ink underlay: seals whitebox AA seams around the old shell ----

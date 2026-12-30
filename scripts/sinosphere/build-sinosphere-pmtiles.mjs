@@ -23,6 +23,7 @@ import { S3Client, GetObjectCommand, HeadObjectCommand, CopyObjectCommand, Delet
 import { Upload } from "@aws-sdk/lib-storage";
 import { makeSinosphereExteriorSvg, detectExposedSlabs, makePagodaRoofOnlySvg } from "./sinosphere-exterior-svg.mjs";
 import { selectCbdGateSites, makePaifangGateSvg } from "./sinosphere-paifang-svg.mjs";
+import { buildSinosphereRoadMotifsSvg } from "./sinosphere-road-motifs-svg.mjs";
 import { selectCbdSkybridges, buildRoofMask, makeChongqingCrystalBridgeSvg } from "../artstyle/cbd-skybridges-svg.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
@@ -473,25 +474,30 @@ async function runWorker(A) {
       await compositeSvg(base, paintedMask, slabParts.join(""), 0, 0, 1024, 1024, false);
     }
 
-    // CBD-only Chinatown Paifang entrance gates
-    if (feats.filter(f => f.hgt >= 40).length >= 10) {
-      try {
-        const tt = await pmT.getZxy(14, x14, y14);
-        if (tt) {
-          const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
-          const gates = selectCbdGateSites(vtT.layers.segment, feats);
-          for (const g of gates) {
-            const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
-            const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
-            const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
-            if (x1 - x0 < 4 || y1 - y0 < 4) continue;
-            const svg = makePaifangGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
-            await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
-            totalGates++;
-          }
+    // Chinese road motifs across ALL roads (red lantern garlands, intersection medallions,
+    // boulevard lantern posts, neighborhood Paifang archways + iconic CBD Paifang gates)
+    try {
+      const tt = await pmT.getZxy(14, x14, y14);
+      if (tt) {
+        const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
+        const segLayer = vtT.layers.segment;
+        const cbdGates = feats.filter(f => f.hgt >= 40).length >= 10 ? selectCbdGateSites(segLayer, feats) : [];
+        for (const g of cbdGates) {
+          const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
+          const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
+          const x1 = Math.min(1024, Math.ceil(g.x + padX)), y1 = Math.min(1024, Math.ceil(g.y + 14));
+          if (x1 - x0 < 4 || y1 - y0 < 4) continue;
+          const svg = makePaifangGateSvg(g, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
+          await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
+          totalGates++;
         }
-      } catch (e) { console.log("  paifang gate error", x14, y14, e.message); }
-    }
+        const motifs = buildSinosphereRoadMotifsSvg(segLayer, feats, { existingGates: cbdGates });
+        if (motifs && motifs.svg) {
+          await compositeSvg(base, paintedMask, motifs.svg, 0, 0, 1024, 1024, false);
+          totalGates += motifs.counts.neighGates;
+        }
+      }
+    } catch (e) { console.log("  sinosphere road motifs error", x14, y14, e.message); }
 
     // Elevated Chongqing "Crystal" horizontal tubular skybridges spanning CBD skyscrapers
     // Strictly clipped against roofMask so bridges NEVER overlap the top of any building.

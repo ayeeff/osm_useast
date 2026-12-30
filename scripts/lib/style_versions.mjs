@@ -8,7 +8,7 @@ export const WHITEBOX_SCHEMA_VERSION = "whitebox-topdown-v3";
 // to signal that existing archives need a full build (build-<style>-pmtiles.mjs).
 export const STYLE_VERSIONS = {
   isometric: "isometric-v7",
-  sinosphere: "sinosphere-v4",
+  sinosphere: "sinosphere-v5",
   rainforest: "rainforest-v4",
   magical: "magical-v4",
   cyberpunk: "cyberpunk-v4",

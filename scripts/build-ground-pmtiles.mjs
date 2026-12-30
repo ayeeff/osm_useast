@@ -3,8 +3,8 @@
 // Stage 1 (ZERO paid APIs): Builds `data/<slug>-2d/<slug>-ground.pmtiles` (z14 1024x1024 WebP, q=78 e=2 + SHA-256 dedup)
 // for every city that has `whitebox-topdown.pmtiles` in R2 `globe`:
 //   - Reads `data/<slug>-2d/<slug>-proxyinput.pmtiles`
-//   - Masks out 100% of Overture `building` + `building_part` polygons to flat warm-slate `#78756f` (dilated 3.5px)
-//   - Preserves exact water, forest/parks, roads, and bare terrain as the clean conditioning input for Stage 2 FLUX Klein.
+//   - Masks out 100% of neutral urban blocks + Overture `building`/`building_part` polygons to pure white `#ffffff`
+//   - Preserves ONLY dark roads/rail, blue rivers/lakes, and green parks/forests as clean conditioning input for Stage 2 FLUX Klein.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +23,7 @@ sharp.concurrency(2);
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_BLD_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
-const GROUND_SCHEMA = "ground-masked-v1";
+const GROUND_SCHEMA = "ground-white-masked-v2";
 
 function parseArgs(argv) {
   const a = {
@@ -157,6 +157,19 @@ async function buildOneCity(s3, pmBld, slug, A) {
         }
         if (!haveAny) continue;
 
+        // White out neutral land/grey building pixels, keeping ONLY dark roads/rail, blue water, and green parks/forests
+        for (let p = 0; p < 1024 * 1024; p++) {
+          const o = p * 3;
+          const r = proxyRaw[o], g2 = proxyRaw[o + 1], b = proxyRaw[o + 2];
+          const isGreen = g2 > r + 8 && g2 > b + 6;
+          const isWater = b > r + 24 && b > g2 - 6 && b > 90;
+          const luma = (r + g2 + b) / 3;
+          const isRoad = !isGreen && !isWater && luma < 98;
+          if (!isGreen && !isWater && !isRoad) {
+            proxyRaw[o] = 255; proxyRaw[o + 1] = 255; proxyRaw[o + 2] = 255;
+          }
+        }
+
         const bldPaths = await getBuildingPaths(pmBld, x14, y14);
         let img = sharp(proxyRaw, { raw: { width: 1024, height: 1024, channels: 3 } });
         if (bldPaths.length) {
@@ -166,7 +179,7 @@ async function buildOneCity(s3, pmBld, slug, A) {
           for (let c = 0; c < bldPaths.length; c += CHUNK) {
             const d = bldPaths.slice(c, c + CHUNK).join("");
             comps.push({
-              input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><path d="${d}" fill="#78756f" stroke="#78756f" stroke-width="3.5" stroke-linejoin="round" fill-rule="evenodd"/></svg>`),
+              input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><path d="${d}" fill="#ffffff" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/></svg>`),
             });
           }
           img = img.composite(comps);
@@ -186,7 +199,7 @@ async function buildOneCity(s3, pmBld, slug, A) {
       metadata: {
         name: `${slug}-ground`, format: "webp", type: "baselayer",
         minzoom: "14", maxzoom: "14", ground_schema: GROUND_SCHEMA,
-        description: `Building-masked ground-only z14 (1024x1024) conditioning tiles for ${slug} (Overture buildings scrubbed to flat #78756f; water, forest, roads preserved)`,
+        description: `White-masked ground-only z14 (1024x1024) conditioning tiles for ${slug} (Overture buildings & urban blocks whited out to #ffffff; roads, water, parks preserved)`,
       },
     });
 

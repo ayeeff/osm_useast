@@ -1,0 +1,115 @@
+name: Recompress & Deduplicate PMTiles (Fast Option A)
+
+# Fast in-place WebP recompress + SHA-256 tile deduplication across existing R2 globe PMTiles.
+# Skips Overture re-rasterization (~10x faster than full rebuild):
+#   - whitebox-topdown: 512px WebP q=70 effort=4 + dedup (~25-30% smaller)
+#   - styled (isometric/sinosphere/rainforest/magical/cyberpunk): 384px WebP q=74 effort=4 + dedup (~60% smaller)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Optional comma-separated city slugs (empty = all cities in this repo)"
+        required: false
+        default: ""
+        type: string
+      targets:
+        description: "Comma-separated targets (whitebox,isometric,sinosphere,rainforest,magical,cyberpunk)"
+        required: false
+        default: "whitebox,isometric,sinosphere,rainforest,magical,cyberpunk"
+        type: string
+      wb_quality:
+        description: "WebP quality for whitebox-topdown (512px)"
+        required: false
+        default: "70"
+        type: string
+      style_quality:
+        description: "WebP quality for styled PMTiles"
+        required: false
+        default: "74"
+        type: string
+      style_tile_size:
+        description: "Tile pixel size for styled PMTiles (384 = ~60% smaller, 512 = original)"
+        required: false
+        default: "384"
+        type: string
+      batch_size:
+        description: "Cities per runner job (higher = fewer concurrent runners needed)"
+        required: false
+        default: "4"
+        type: string
+      force:
+        description: "Recompress even if R2 metadata already matches target profile"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      batches_json: ${{ steps.make_plan.outputs.batches_json }}
+      has_batches: ${{ steps.make_plan.outputs.has_batches }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Plan city batches
+        id: make_plan
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8")).map(c => c.city);
+            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+            const selected = filter.length ? all.filter(c => filter.includes(c)) : all;
+            const bsz = Math.max(1, Number("${{ inputs.batch_size }}") || 4);
+            const batches = [];
+            for (let i = 0; i < selected.length; i += bsz) {
+              const slice = selected.slice(i, i + bsz);
+              batches.push({ id: `b${batches.length}`, slugs: slice.join(",") });
+            }
+            console.log(`Planned ${batches.length} batches for ${selected.length} cities`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `batches_json=${JSON.stringify(batches)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_batches=${batches.length > 0}\n`);
+          '
+
+  recompress:
+    needs: plan
+    if: needs.plan.outputs.has_batches == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        batch: ${{ fromJson(needs.plan.outputs.batches_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install deps
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Recompress batch ${{ matrix.batch.id }} (${{ matrix.batch.slugs }})
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: globe
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then FORCE_FLAG="--force"; fi
+          node scripts/recompress-pmtiles.mjs \
+            --slugs "${{ matrix.batch.slugs }}" \
+            --targets "${{ inputs.targets }}" \
+            --wb-quality "${{ inputs.wb_quality }}" \
+            --style-quality "${{ inputs.style_quality }}" \
+            --style-tile-size "${{ inputs.style_tile_size }}" \
+            --effort 4 \
+            --concurrency 12 \
+            $FORCE_FLAG

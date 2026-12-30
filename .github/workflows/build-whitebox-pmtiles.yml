@@ -77,7 +77,7 @@ on:
       style_quality:
         description: "WebP quality (1-100) for linked style PMTiles"
         required: false
-        default: "84"
+        default: "74"
         type: string
 
 permissions:

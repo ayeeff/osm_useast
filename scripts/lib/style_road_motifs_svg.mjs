@@ -1,9 +1,12 @@
 // scripts/lib/style_road_motifs_svg.mjs
-// Style-specific road & streetscape motifs rendered across ALL Overture road classes in a 1024x1024 cell:
-//   - cyberpunk  : glowing cyan/magenta/amber lane trails, neon junction nodes, elevated yellow sky-rail on arterials
-//   - magical    : storybook stone plaza fountains at intersections, warm golden street lamps, painterly oak/autumn street trees
-//   - rainforest : dense boulevard tropical tree canopies with drop shadows + planted green medians on arterials
-//   - isometric  : crisp sidewalk street trees lining avenues and residential blocks
+// Style-specific road & streetscape motifs rendered from a world-anchored,
+// multi-cell Overture transportation graph. Positions for trees, street props,
+// medallions and junctions are anchored to world coordinates so neighbouring
+// 1024px cells draw the same feature on both sides of every tile boundary.
+import {
+  combineLineLayers, sampleSegmentsWorld, collectNodesFromSegments, hashU32, hash01,
+} from "./world_layout.mjs";
+import { buildStreetLifeSvg } from "./street_life_svg.mjs";
 
 const f1 = (n) => String(Math.round(n * 10) / 10);
 
@@ -31,53 +34,82 @@ const ROAD_CLASSES = new Set(["motorway", "trunk", "primary", "secondary", "tert
 const MAJOR_CLASSES = new Set(["motorway", "trunk", "primary", "secondary", "tertiary"]);
 const ROAD_SPAN = { motorway: 22, trunk: 20, primary: 18, secondary: 15, tertiary: 13, residential: 10, living_street: 9, unclassified: 10 };
 
-export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
-  if (!segLayer || !style) return null;
-  const sc = 1024 / segLayer.extent;
-  const margin = opts.margin ?? 14;
-  const nodeDeg = new Map();
-  const segments = [];
+function bboxNearViewport(s, cellPx, margin) {
+  const minX = Math.min(s.ax, s.bx), maxX = Math.max(s.ax, s.bx);
+  const minY = Math.min(s.ay, s.by), maxY = Math.max(s.ay, s.by);
+  return maxX >= -margin && minX <= cellPx + margin && maxY >= -margin && minY <= cellPx + margin;
+}
 
+function pickSpacedNodes(nodes, minSpacing, originX, originY, salt, opts = {}) {
+  const minDeg = opts.minDeg ?? 3;
+  const requireMajor = opts.requireMajor ?? false;
+  const margin = opts.margin ?? 10;
+  const list = nodes.filter((n) => n.deg >= minDeg && (!requireMajor || n.major) &&
+    n.x >= -margin && n.x <= opts.cellPx + margin && n.y >= -margin && n.y <= opts.cellPx + margin);
+  list.sort((a, b) => {
+    const ha = hashU32(Math.round(a.x + originX), Math.round(a.y + originY), salt ^ 0x6e);
+    const hb = hashU32(Math.round(b.x + originX), Math.round(b.y + originY), salt ^ 0x6e);
+    return (b.deg - a.deg) || ((b.major ? 1 : 0) - (a.major ? 1 : 0)) || (ha - hb);
+  });
+  const chosen = [];
+  for (const n of list) {
+    if (chosen.some((c) => Math.hypot(c.x - n.x, c.y - n.y) < minSpacing)) continue;
+    chosen.push(n);
+  }
+  return chosen;
+}
+
+export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
+  if (!segLayer && !opts.layers) return null;
+  const cellPx = opts.cellPx || 1024;
+  const originX = opts.originX || 0;
+  const originY = opts.originY || 0;
+  if (opts.layers) segLayer = combineLineLayers(opts.layers, cellPx);
+  if (!segLayer) return null;
+  const sc = cellPx / (segLayer.extent || cellPx);
+  const salt = hashU32(style.length * 131, cellPx, 0x0a11);
+
+  const segments = [];
   for (let i = 0; i < segLayer.length; i++) {
     const ft = segLayer.feature(i);
-    if (ft.type !== 2) continue;
+    if (!ft || ft.type !== 2) continue;
     const p = ft.properties || {};
     if (p.subtype !== "road" || !ROAD_CLASSES.has(p.class)) continue;
     if (typeof p.road_flags === "string" && p.road_flags.includes("is_tunnel")) continue;
     const cls = p.class;
     const span = ROAD_SPAN[cls] || 11;
+    const major = MAJOR_CLASSES.has(cls);
     const geom = ft.loadGeometry();
     for (const line of geom) {
-      for (let k = 0; k < line.length; k++) {
-        const px = line[k].x * sc, py = line[k].y * sc;
-        if (px >= margin && px <= 1024 - margin && py >= margin && py <= 1024 - margin) {
-          const nk = `${Math.round(px / 5)},${Math.round(py / 5)}`;
-          const rec = nodeDeg.get(nk) || { x: px, y: py, deg: 0, major: false };
-          rec.deg++;
-          if (MAJOR_CLASSES.has(cls)) rec.major = true;
-          nodeDeg.set(nk, rec);
-        }
-      }
       for (let k = 0; k < line.length - 1; k++) {
         const ax = line[k].x * sc, ay = line[k].y * sc;
         const bx = line[k + 1].x * sc, by = line[k + 1].y * sc;
         const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy);
-        if (len < 12) continue;
-        segments.push({ ax, ay, bx, by, dx, dy, len, cls, span, major: MAJOR_CLASSES.has(cls) });
+        if (len < 6) continue;
+        segments.push({ ax, ay, bx, by, dx, dy, len, cls, span, major });
       }
     }
   }
   if (!segments.length) return null;
 
-  const out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
+  const near = segments.filter((s) => bboxNearViewport(s, cellPx, 260));
+  if (!near.length) return null;
+  const nodes = collectNodesFromSegments(segments, cellPx, originX, originY, 5);
+  const out = ['<svg xmlns="http://www.w3.org/2000/svg" width="' + cellPx + '" height="' + cellPx + '" viewBox="0 0 ' + cellPx + ' ' + cellPx + '">'];
+  let streetLifeAdded = false;
+  const appendStreetLife = () => {
+    if (streetLifeAdded) return;
+    streetLifeAdded = true;
+    const life = buildStreetLifeSvg(style, near, nodes, feats, { cellPx, originX, originY });
+    if (life.svg) out.push(life.svg);
+  };
 
   if (style === "cyberpunk") {
-    // 1) Glowing neon lane light-trails along roads
+    // 1) Glowing neon lane light-trails along the connected road graph
     const cyanLines = [], magLines = [], railLines = [];
-    for (const s of segments) {
+    for (const s of near) {
       const segD = "M" + f1(s.ax) + "," + f1(s.ay) + "L" + f1(s.bx) + "," + f1(s.by);
       if (s.cls === "primary" || s.cls === "trunk") {
-        // Signature elevated amber/yellow transit guideway (from out_4x4_cyberpunk_post.png) + cyan flanking lanes
         railLines.push(segD);
         const nx = (-s.dy / s.len) * 3.8, ny = (s.dx / s.len) * 3.8;
         cyanLines.push("M" + f1(s.ax + nx) + "," + f1(s.ay + ny) + "L" + f1(s.bx + nx) + "," + f1(s.by + ny));
@@ -85,7 +117,8 @@ export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
       } else if (s.major) {
         cyanLines.push(segD);
       } else if (s.len >= 22) {
-        (Math.round(s.ax + s.ay) % 3 === 0 ? magLines : cyanLines).push(segD);
+        if ((hashU32(Math.round(s.ax + originX), Math.round(s.ay + originY), salt ^ 0x31) & 1) === 0) magLines.push(segD);
+        else cyanLines.push(segD);
       }
     }
     if (cyanLines.length) {
@@ -101,17 +134,15 @@ export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
       out.push('<path d="' + railLines.join("") + '" fill="none" stroke="#f5c242" stroke-opacity="0.9" stroke-width="1.4" stroke-linecap="round"/>');
     }
     // 2) Glowing holo-junction rings at intersections
-    const nodes = [];
-    for (const rec of nodeDeg.values()) {
-      if (rec.deg < 3 || nodes.length >= 36) continue;
-      if (nodes.some(n => Math.hypot(n.x - rec.x, n.y - rec.y) < 58)) continue;
+    const ringNodes = pickSpacedNodes(nodes, 58, originX, originY, salt ^ 0x42, { minDeg: 3, margin: 8, cellPx });
+    for (const rec of ringNodes) {
       if (hitsBuilding(rec.x, rec.y, feats)) continue;
-      nodes.push(rec);
       const r = rec.major ? 5.2 : 3.4;
       const col = rec.major ? "#4de0e8" : "#e84cc2";
       out.push('<circle cx="' + f1(rec.x) + '" cy="' + f1(rec.y) + '" r="' + f1(r) + '" fill="#0c1222" fill-opacity="0.7" stroke="' + col + '" stroke-opacity="0.85" stroke-width="0.95"/>');
       out.push('<circle cx="' + f1(rec.x) + '" cy="' + f1(rec.y) + '" r="' + f1(r * 0.4) + '" fill="#f5c242"/>');
     }
+    appendStreetLife();
     out.push("</svg>");
     return out.join("");
   }
@@ -123,14 +154,10 @@ export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
     ? { dark: "#2e5427", mid: "#4f7d38", lit: "#8cb048", accent: "#6da142", shadow: "#1e2615" }
     : { dark: "#345428", mid: "#4e733b", lit: "#749656", accent: "#5c8045", shadow: "#161713" };
 
-  // Magical: sunlit plaza fountains at major intersections (matching out_4x4_studioghibli_post.png)
   if (style === "magical") {
-    const plazas = [];
-    for (const rec of nodeDeg.values()) {
-      if (rec.deg < 3 || !rec.major || plazas.length >= 16) continue;
-      if (plazas.some(p => Math.hypot(p.x - rec.x, p.y - rec.y) < 110)) continue;
+    const plazas = pickSpacedNodes(nodes, 110, originX, originY, salt ^ 0x53, { minDeg: 3, requireMajor: true, margin: 8, cellPx });
+    for (const rec of plazas) {
       if (hitsBuilding(rec.x, rec.y, feats)) continue;
-      plazas.push(rec);
       const { x, y } = rec;
       out.push('<circle cx="' + f1(x + 0.8) + '" cy="' + f1(y + 1.0) + '" r="6.4" fill="#2a2621" fill-opacity="0.24"/>');
       out.push('<circle cx="' + f1(x) + '" cy="' + f1(y) + '" r="6.2" fill="#e8dfc6" stroke="#2a2621" stroke-width="0.65"/>');
@@ -139,52 +166,48 @@ export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
     }
   }
 
-  // Rainforest: planted emerald median strips along primary/secondary arterials
   if (style === "rainforest") {
-    const medLines = [];
-    for (const s of segments) {
-      if (s.cls === "primary" || s.cls === "secondary") {
-        medLines.push("M" + f1(s.ax) + "," + f1(s.ay) + "L" + f1(s.bx) + "," + f1(s.by));
-      }
-    }
-    if (medLines.length) {
-      out.push('<path d="' + medLines.join("") + '" fill="none" stroke="#4f7d38" stroke-opacity="0.72" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="9,4"/>');
+    // World-anchored planted median dashes along primary/secondary arterials.
+    const arterials = near.filter((s) => (s.cls === "primary" || s.cls === "secondary") && s.len >= 12);
+    const medPts = sampleSegmentsWorld(arterials, 13, cellPx, originX, originY, 8);
+    for (const p of medPts) {
+      if (p.x < -2 || p.x > cellPx + 2 || p.y < -2 || p.y > cellPx + 2) continue;
+      const ang = Math.atan2(p.uy, p.ux) * 180 / Math.PI;
+      out.push('<rect x="-4.2" y="-1.55" width="8.4" height="3.1" rx="1.4" fill="#4f7d38" fill-opacity="0.72" transform="translate(' + f1(p.x) + "," + f1(p.y) + ') rotate(' + f1(ang) + ')"/>');
     }
   }
 
-  // Sidewalk street trees lining roads (higher density in rainforest, painterly oak/autumn in magical, crisp urban in isometric)
-  const trees = [];
-  const maxTrees = style === "rainforest" ? 360 : style === "magical" ? 260 : 220;
-  const minSpace = style === "rainforest" ? 18 : style === "magical" ? 24 : 26;
+  // World-anchored sidewalk trees (both sides of majors, alternating side on minors).
   const stepMajor = style === "rainforest" ? 24 : 34;
   const stepMinor = style === "rainforest" ? 36 : 48;
-
-  for (const s of segments) {
-    if (trees.length >= maxTrees) break;
-    const ux = s.dx / s.len, uy = s.dy / s.len;
-    const px = -uy, py = ux;
-    const step = s.major ? stepMajor : stepMinor;
-    const nSteps = Math.max(1, Math.floor(s.len / step));
-    const curb = s.span * 0.54;
-    for (let j = 0; j < nSteps && trees.length < maxTrees; j++) {
-      const t = (j + 0.5) / nSteps;
-      const mx = s.ax + s.dx * t, my = s.ay + s.dy * t;
-      for (const side of (s.major ? [-1, 1] : [(j % 2 === 0 ? -1 : 1)])) {
-        const tx = mx + px * side * curb, ty = my + py * side * curb;
-        if (tx < 8 || tx > 1016 || ty < 8 || ty > 1016) continue;
-        if (trees.some(q => Math.hypot(q.x - tx, q.y - ty) < minSpace)) continue;
-        if (hitsBuilding(tx, ty, feats)) continue;
-        const h = Math.abs(Math.imul(Math.round(tx * 13), 73856093) ^ Math.imul(Math.round(ty * 17), 19349663)) % 100;
-        const r = (style === "rainforest" ? 3.8 : style === "magical" ? 3.4 : 2.8) + (h % 14) * 0.14;
-        trees.push({ x: tx, y: ty, r, h });
-      }
+  const majorSegs = near.filter((s) => s.major && s.len >= 8);
+  const minorSegs = near.filter((s) => !s.major && s.len >= 8);
+  const treePts = [
+    ...sampleSegmentsWorld(majorSegs, stepMajor, cellPx, originX, originY, 16),
+    ...sampleSegmentsWorld(minorSegs, stepMinor, cellPx, originX, originY, 16),
+  ];
+  const trees = new Map();
+  for (const p of treePts) {
+    let px = -p.uy, py = p.ux;
+    if (px < 0 || (Math.abs(px) < 1e-4 && py < 0)) { px = -px; py = -py; }
+    const sides = p.seg.major ? [-1, 1] : [(hash01(Math.round(p.wx), Math.round(p.wy), salt ^ 0x61) < 0.5 ? -1 : 1)];
+    const curb = (p.seg.span || 12) * 0.54;
+    for (const side of sides) {
+      const tx = p.x + px * side * curb, ty = p.y + py * side * curb;
+      if (tx < -12 || tx > cellPx + 12 || ty < -12 || ty > cellPx + 12) continue;
+      if (hitsBuilding(tx, ty, feats)) continue;
+      const wx = Math.round(p.wx + px * side * curb), wy = Math.round(p.wy + py * side * curb);
+      const key = wx + "," + wy;
+      if (trees.has(key)) continue;
+      const h = hashU32(wx, wy, salt ^ 0x62);
+      const r = (style === "rainforest" ? 3.8 : style === "magical" ? 3.4 : 2.8) + (h % 14) * 0.14;
+      trees.set(key, { x: tx, y: ty, r, h });
     }
   }
-
-  for (const tr of trees) {
+  for (const tr of trees.values()) {
     const { x, y, r, h } = tr;
-    const mainCol = (style === "magical" && h < 22) ? treePal.accent : (h % 2 === 0 ? treePal.mid : treePal.dark);
-    const hiCol = (style === "magical" && h < 22) ? "#f2c864" : treePal.lit;
+    const mainCol = (style === "magical" && h % 100 < 22) ? treePal.accent : (h & 1 ? treePal.mid : treePal.dark);
+    const hiCol = (style === "magical" && h % 100 < 22) ? "#f2c864" : treePal.lit;
     out.push('<circle cx="' + f1(x + 1.2) + '" cy="' + f1(y + 1.5) + '" r="' + f1(r) + '" fill="' + treePal.shadow + '" fill-opacity="0.30"/>');
     out.push('<circle cx="' + f1(x) + '" cy="' + f1(y) + '" r="' + f1(r) + '" fill="' + mainCol + '" stroke="' + treePal.shadow + '" stroke-opacity="0.55" stroke-width="0.45"/>');
     out.push('<circle cx="' + f1(x - r * 0.28) + '" cy="' + f1(y - r * 0.28) + '" r="' + f1(r * 0.48) + '" fill="' + hiCol + '" fill-opacity="0.85"/>');
@@ -192,7 +215,7 @@ export function buildStyleRoadMotifsSvg(style, segLayer, feats, opts = {}) {
       out.push('<circle cx="' + f1(x + r * 0.32) + '" cy="' + f1(y + r * 0.22) + '" r="' + f1(r * 0.42) + '" fill="' + treePal.accent + '" fill-opacity="0.8"/>');
     }
   }
-
+  appendStreetLife();
   out.push("</svg>");
   return out.join("");
 }

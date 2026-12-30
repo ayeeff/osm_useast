@@ -63,9 +63,11 @@ export function makeExteriorSvg(seed, spec) {
   const theme = spec.theme || null;
   const rStyle = theme?.roofStyle || "";
   const cls = use === "commercial" ? "tower" : use === "sporting" ? "metal" : hpx >= 20 ? "tower" : rnd() < 0.65 ? "mid" : "metal";
-  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
-  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS, rnd);
-  const accent = (theme?.neon && rnd() < 0.85) ? theme.neon[0] : pick(NEON, rnd);
+  // Strict district palette when a theme is supplied (renderer always supplies
+  // one, including a spatial fallback for cities with empty neighborhoods).
+  const base = theme?.walls ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const roofCol = theme?.roofs ? pick(theme.roofs, rnd) : pick(ROOF_SETS, rnd);
+  const accent = theme?.neon ? pick(theme.neon, rnd) : pick(NEON, rnd);
   const accent2 = theme?.neon ? pick(theme.neon, rnd) : pick(NEON, rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), neonFill = new Map(), baseFill = new Map();

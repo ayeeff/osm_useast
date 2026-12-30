@@ -4,6 +4,7 @@
 // - Tilted gridded rooftop solar panel arrays
 // - Boxy rooftop planter gardens with mini rectangular trees
 // - Sparse parkland tree scatter directly from unpainted green ground pixels
+import { hashU32, hash01 } from "../lib/world_layout.mjs";
 
 const f1 = (n) => String(Math.round(n * 10) / 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -115,50 +116,64 @@ export function drawVoxelRooftopGardenSvg(out, rcX, rcY, rw, rh, rnd, ink = "#16
   return true;
 }
 
-// Scatter SPARSE smooth rectangular-prism trees across unpainted green parkland pixels
-export function makeParklandVoxelTreesSvg(base, paintedMask, W = 1024, H = 1024, seed = 11) {
-  const rnd = mulberry32((Math.imul(((seed >>> 0) || 1), 2654435761)) >>> 0);
+// Scatter SPARSE smooth rectangular-prism trees across unpainted green parkland pixels.
+// Candidate positions are anchored to a world-space 28px grid (originX/originY = world
+// offset of this cell's top-left corner), jittered and gated by world-coordinate hashes,
+// and scanned with a 16px halo so trees straddling a cell border draw identical halves
+// in both neighbouring cells.
+export function makeParklandVoxelTreesSvg(base, paintedMask, W = 1024, H = 1024, seed = 11, opts = {}) {
+  const originX = opts.originX || 0, originY = opts.originY || 0;
   const step = 28;
+  const salt = (Math.imul(((seed >>> 0) || 1), 2654435761)) >>> 0;
   const trees = [];
+  const clampX = (v) => (v < 0 ? 0 : v >= W ? W - 1 : v);
+  const clampY = (v) => (v < 0 ? 0 : v >= H ? H - 1 : v);
 
   const isGreenPark = (x, y) => {
-    const xi = Math.round(x), yi = Math.round(y);
-    if (xi < 6 || xi >= W - 6 || yi < 6 || yi >= H - 6) return false;
+    const xi = clampX(Math.round(x)), yi = clampY(Math.round(y));
     const idx = yi * W + xi;
     if (paintedMask[idx]) return false;
     const r = base[idx * 3], g = base[idx * 3 + 1], b = base[idx * 3 + 2];
     return g >= 82 && g <= 195 && g > r + 8 && g > b + 14 && r < 165 && b < 135;
   };
 
-  for (let gy = 14; gy < H - 12; gy += step) {
-    for (let gx = 14; gx < W - 12; gx += step) {
-      const tx = gx + (rnd() - 0.5) * 16;
-      const ty = gy + (rnd() - 0.5) * 16;
+  const gx0 = Math.floor((originX - 18) / step), gx1 = Math.ceil((originX + W + 18) / step);
+  const gy0 = Math.floor((originY - 18) / step), gy1 = Math.ceil((originY + H + 18) / step);
+  for (let gy = gy0; gy <= gy1; gy++) {
+    for (let gx = gx0; gx <= gx1; gx++) {
+      const wgx = gx * step, wgy = gy * step;
+      const txw = wgx + (hash01(wgx, wgy, salt ^ 0x11) - 0.5) * 16;
+      const tyw = wgy + (hash01(wgx, wgy, salt ^ 0x12) - 0.5) * 16;
+      const tx = txw - originX, ty = tyw - originY;
+      if (tx < -16 || tx > W + 16 || ty < -16 || ty > H + 16) continue;
       if (!isGreenPark(tx, ty)) continue;
       if (!isGreenPark(tx - 4, ty) || !isGreenPark(tx + 4, ty) || !isGreenPark(tx, ty - 4) || !isGreenPark(tx, ty + 4)) continue;
       // Skip enclosed stadium playing fields (e.g. MCG cricket oval)
-      const xi = Math.round(tx), yi = Math.round(ty);
-      let hitN = false, hitS = false, hitE = false, hitW = false;
-      for (let d = 8; d <= 54; d += 6) {
-        if (!hitN && yi - d >= 0 && paintedMask[(yi - d) * W + xi]) hitN = true;
-        if (!hitS && yi + d < H && paintedMask[(yi + d) * W + xi]) hitS = true;
-        if (!hitW && xi - d >= 0 && paintedMask[yi * W + (xi - d)]) hitW = true;
-        if (!hitE && xi + d < W && paintedMask[yi * W + (xi + d)]) hitE = true;
+      if (tx >= 54 && tx < W - 54 && ty >= 54 && ty < H - 54) {
+        const xi = Math.round(tx), yi = Math.round(ty);
+        let hitN = false, hitS = false, hitE = false, hitW = false;
+        for (let d = 8; d <= 54; d += 6) {
+          if (!hitN && yi - d >= 0 && paintedMask[(yi - d) * W + xi]) hitN = true;
+          if (!hitS && yi + d < H && paintedMask[(yi + d) * W + xi]) hitS = true;
+          if (!hitW && xi - d >= 0 && paintedMask[yi * W + (xi - d)]) hitW = true;
+          if (!hitE && xi + d < W && paintedMask[yi * W + (xi + d)]) hitE = true;
+        }
+        if (hitN && hitS && hitE && hitW) continue;
       }
-      if (hitN && hitS && hitE && hitW) continue;
-      // Tasteful sparse parkland density (~28% on a 28px grid -> ~4-5x fewer trees than before)
-      if (rnd() > 0.28) continue;
-      const w = 4.2 + rnd() * 2.6;
-      const h = 7.0 + rnd() * 6.5;
-      const th = 2.4 + rnd() * 2.6;
-      trees.push({ x: tx, y: ty, w, h, th });
+      // Tasteful sparse parkland density (~28% on a 28px grid, stable across cells).
+      if (hash01(wgx, wgy, salt ^ 0x13) > 0.28) continue;
+      const w = 4.2 + hash01(wgx, wgy, salt ^ 0x14) * 2.6;
+      const h = 7.0 + hash01(wgx, wgy, salt ^ 0x15) * 6.5;
+      const th = 2.4 + hash01(wgx, wgy, salt ^ 0x16) * 2.6;
+      trees.push({ x: tx, y: ty, w, h, th, seed: hashU32(wgx, wgy, salt ^ 0x17) });
     }
   }
 
   if (!trees.length) return "";
-  trees.sort((a, b) => a.y - b.y);
+  trees.sort((a, b) => a.y - b.y || a.x - b.x);
   const out = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`];
   for (const t of trees) {
+    const rnd = mulberry32((t.seed ^ salt) >>> 0);
     drawVoxelTreeSvg(out, t.x, t.y, t.w, t.h, t.th, rnd, false);
   }
   out.push("</svg>");

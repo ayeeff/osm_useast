@@ -71,7 +71,7 @@ export function makeExteriorSvg(seed, spec) {
   const use = spec.use || "residential";
   const theme = spec.theme || null;
   const base = use === "sporting" ? pick([R.sand, R.honey, R.cedar], rnd)
-    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(TIMBER_WALLS, rnd);
+    : theme?.walls ? pick(theme.walls, rnd) : pick(TIMBER_WALLS, rnd);
   const roofPalette = theme?.roofs || LEAF_SET;
   const rStyle = theme?.roofStyle || "";
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), vineFill = new Map(), baseFill = new Map();

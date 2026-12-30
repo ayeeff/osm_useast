@@ -43,18 +43,21 @@ function pointInRing(ring, x, y) {
 // Select CBD-only road gate placements from Overture transportation `segment` layer + cell buildings.
 // Returns array of { x, y, px, py, spanPx, hpx, seed } where (px, py) is unit vector ACROSS the road.
 export function selectCbdGateSites(segLayer, feats, opts = {}) {
-  const minCellTall = opts.minCellTall ?? 10;     // cell must have >=10 buildings >= 40m to qualify as CBD
+  const size = opts.size ?? 1024;
+  // District-level gating: do not switch gate presence on/off at a cell-wide count
+  // threshold. Local density + world-anchored road sampling keeps neighbouring
+  // cells consistent across tile seams.
+  const minCellTall = opts.minCellTall ?? 0;
   const minLocalTall = opts.minLocalTall ?? 4;    // local 150px radius must have >=4 buildings >= 32m
   const minSpacing = opts.minSpacing ?? 230;      // spacing between gates so only iconic CBD entrances get them
-  const maxGates = opts.maxGates ?? 5;
-  const margin = opts.margin ?? 44;
+  const maxGates = opts.maxGates ?? 6;
+  const margin = opts.margin ?? 48;
 
   if (!segLayer || !feats || feats.length === 0) return [];
-  const tallCell = feats.filter(f => f.hgt >= 40);
-  if (tallCell.length < minCellTall) return [];
+  if (minCellTall > 0 && feats.filter(f => f.hgt >= 40).length < minCellTall) return [];
 
   const tallLocal = feats.filter(f => f.hgt >= 32);
-  const sc = 1024 / segLayer.extent;
+  const sc = size / segLayer.extent;
   const allowedClasses = new Set(["primary", "secondary", "tertiary"]);
   const candidates = [];
 
@@ -74,7 +77,7 @@ export function selectCbdGateSites(segLayer, feats, opts = {}) {
         const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy);
         if (len < 22) continue;
         const mx = (ax + bx) * 0.5, my = (ay + by) * 0.5;
-        if (mx < margin || mx > 1024 - margin || my < margin || my > 1024 - margin) continue;
+        if (mx < margin || mx > size - margin || my < margin || my > size - margin) continue;
 
         // CBD density check around this road midpoint
         let nearTall = 0, hSum = 0;

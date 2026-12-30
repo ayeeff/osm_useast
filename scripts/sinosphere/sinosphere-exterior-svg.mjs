@@ -344,8 +344,8 @@ export function makeSinosphereExteriorSvg(seed, spec) {
   const isCurtain = (use === "commercial" && hpx >= 14) || (cls === "gold" && hpx >= 20);
   const isPavilion = cls === "pavilion" || theme?.roofStyle === "imperial";
   const base = use === "sporting" ? pick([S.cream, S.ivory, S.sandLight], rnd)
-    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
-  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(PAGODA_ROOFS[cls], rnd);
+    : theme?.walls ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const roofCol = theme?.roofs ? pick(theme.roofs, rnd) : pick(PAGODA_ROOFS[cls], rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [], roofOut = [];

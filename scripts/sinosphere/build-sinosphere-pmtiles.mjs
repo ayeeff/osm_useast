@@ -26,17 +26,19 @@ import { selectCbdGateSites, makePaifangGateSvg } from "./sinosphere-paifang-svg
 import { buildSinosphereRoadMotifsSvg } from "./sinosphere-road-motifs-svg.mjs";
 import { selectCbdSkybridges, buildRoofMask, makeChongqingCrystalBridgeSvg } from "../artstyle/cbd-skybridges-svg.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
-import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
+import { loadNeighborhoodIndex, pixelToLonLat, getDistrictTheme } from "../lib/neighborhood_themes.mjs";
+import { combineLineLayers } from "../lib/world_layout.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
 import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
+import { computePreGradeWaterMask, computeCellQa } from "../lib/render_quality.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
 const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/transportation.pmtiles";
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: 4, cellsFile: "", shardKey: "" };
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: 4, cellsFile: "", shardKey: "", qa: true, qaStrict: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -51,6 +53,8 @@ function parseArgs(argv) {
     else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
     else if (k === "--cells-file") { a.cellsFile = v; i++; }
     else if (k === "--shard-key") { a.shardKey = v; i++; }
+    else if (k === "--no-qa") a.qa = false;
+    else if (k === "--qa-strict") a.qaStrict = true;
     else if (k === "--worker") a.worker = true;
     else if (k === "--assemble") a.assemble = true;
   }
@@ -298,6 +302,24 @@ async function runWorker(A) {
   const pmT = new PMTiles(new HttpsSource(OVERTURE_TRANS_URL));
   const neighIdx = await loadNeighborhoodIndex(s3, BUCKET, A.slug);
   const ovCache = new LruMap(36);
+  const transCache = new LruMap(64);
+  const getTransLayer = (cx, cy) => {
+    const key = `${cx}_${cy}`;
+    let p = transCache.get(key);
+    if (p !== undefined) return p;
+    p = (async () => {
+      try {
+        const tt = await pmT.getZxy(14, cx, cy);
+        if (tt) {
+          const vt = new VectorTile(new Pbf(Buffer.from(tt.data)));
+          return vt.layers.segment || null;
+        }
+      } catch (e) { console.log("  trans fetch error", cx, cy, e.message); }
+      return null;
+    })();
+    transCache.set(key, p);
+    return p;
+  };
   const getLayer = (cx, cy) => {
     const key = `${cx}_${cy}`;
     let p = ovCache.get(key);
@@ -353,7 +375,20 @@ async function runWorker(A) {
     return any;
   };
 
-  let nextCell = 0, doneCells = 0;
+  let nextCell = 0, doneCells = 0, qaCells = 0, qaFlagged = 0;
+  const qaIssueCounts = new Map();
+  const runQa = (x14, y14, rgb, paintedMask, feats, waterMask) => {
+    if (!A.qa) return;
+    let qa;
+    try { qa = computeCellQa({ rgb, paintedMask, feats, waterMask, size: 1024 }); }
+    catch (e) { console.log("  [qa] error", x14, y14, e.message); return; }
+    qaCells++;
+    const all = [...qa.fatal, ...qa.issues];
+    if (all.length) qaFlagged++;
+    for (const s of all) { const k = s.split(":")[0]; qaIssueCounts.set(k, (qaIssueCounts.get(k) || 0) + 1); }
+    if (qa.fatal.length) throw new Error(`QA gate failed ${x14}/${y14}: ${qa.fatal.join(",")} ${JSON.stringify(qa.metrics)}`);
+    if (A.qaStrict && qa.issues.length) throw new Error(`QA strict failed ${x14}/${y14}: ${qa.issues.join(",")} ${JSON.stringify(qa.metrics)}`);
+  };
   const processCell = async (x14, y14) => {
     const t0 = Date.now();
     const base = Buffer.alloc(1024 * 1024 * 3);
@@ -452,6 +487,7 @@ async function runWorker(A) {
     feats.sort((a, b) => a.hgt - b.hgt);
 
     const paintedMask = new Uint8Array(1024 * 1024);
+    const waterMask = computePreGradeWaterMask(base, 1024, 1024);
     gradeBaseGround(base, "sinosphere");
     if (feats.length > 0) {
       // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
@@ -462,7 +498,7 @@ async function runWorker(A) {
       let curParts = [], curElems = 0;
       for (const f of feats) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
-        const theme = neighIdx ? getNeighborhoodTheme("sinosphere", neighIdx.lookup(lon, lat)) : null;
+        const theme = getDistrictTheme("sinosphere", neighIdx ? neighIdx.lookup(lon, lat) : null, lon, lat);
         const one = stripSvg(makeSinosphereExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
           w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme, use: f.use,
         }));
@@ -473,7 +509,7 @@ async function runWorker(A) {
       if (curParts.length) bldChunkParts.push(curParts);
       const SVG_OPEN = '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">';
       for (const parts of bldChunkParts) {
-        await compositeSvg(base, paintedMask, SVG_OPEN + parts.join("") + "</svg>", 0, 0, 1024, 1024, true);
+        await compositeSvg(base, paintedMask, SVG_OPEN + parts.join("") + "</svg>", 0, 0, 1024, 1024, true, waterMask);
       }
     }
 
@@ -491,12 +527,16 @@ async function runWorker(A) {
 
     // Chinese road motifs across ALL roads (red lantern garlands, intersection medallions,
     // boulevard lantern posts, neighborhood Paifang archways + iconic CBD Paifang gates)
+    const originX = x14 * 1024, originY = y14 * 1024;
     try {
-      const tt = await pmT.getZxy(14, x14, y14);
-      if (tt) {
-        const vtT = new VectorTile(new Pbf(Buffer.from(tt.data)));
-        const segLayer = vtT.layers.segment;
-        const cbdGates = feats.filter(f => f.hgt >= 40).length >= 10 ? selectCbdGateSites(segLayer, feats) : [];
+      const transEntries = [];
+      const transLayers = await Promise.all(
+        [-1, 0, 1].flatMap((gy) => [-1, 0, 1].map(async (gx) => ({ layer: await getTransLayer(x14 + gx, y14 + gy), gx, gy })))
+      );
+      for (const e of transLayers) if (e.layer) transEntries.push(e);
+      if (transEntries.length) {
+        const combinedTrans = combineLineLayers(transEntries, 1024);
+        const cbdGates = selectCbdGateSites(combinedTrans, feats, { size: 1024, margin: 48 });
         for (const g of cbdGates) {
           const padX = Math.ceil(g.spanPx * 0.9) + 12, padTop = Math.ceil(g.hpx) + 16;
           const x0 = Math.max(0, Math.floor(g.x - padX)), y0 = Math.max(0, Math.floor(g.y - padTop));
@@ -506,7 +546,7 @@ async function runWorker(A) {
           await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false);
           totalGates++;
         }
-        const motifs = buildSinosphereRoadMotifsSvg(segLayer, feats, { existingGates: cbdGates });
+        const motifs = buildSinosphereRoadMotifsSvg(combinedTrans, feats, { existingGates: cbdGates, cellPx: 1024, originX, originY });
         if (motifs && motifs.svg) {
           await compositeSvg(base, paintedMask, motifs.svg, 0, 0, 1024, 1024, false);
           totalGates += motifs.counts.neighGates;
@@ -517,7 +557,7 @@ async function runWorker(A) {
     // Elevated Chongqing "Crystal" horizontal tubular skybridges spanning CBD skyscrapers
     // Strictly clipped against roofMask so bridges NEVER overlap the top of any building.
     const roofMask = buildRoofMask(feats, 1024, 1024);
-    const crystalBridges = selectCbdSkybridges(feats, { roofMask });
+    const crystalBridges = selectCbdSkybridges(feats, { roofMask, size: 1024, margin: 48 });
     for (const br of crystalBridges) {
       const x0 = Math.max(0, Math.floor(Math.min(br.a.x, br.b.x) - br.bridgeH * 0.25 - 22));
       const y0 = Math.max(0, Math.floor(Math.min(br.a.y, br.b.y) - br.bridgeH - 20));
@@ -527,6 +567,8 @@ async function runWorker(A) {
       const svg = makeChongqingCrystalBridgeSvg(br, { w: x1 - x0, h: y1 - y0, ox: x0, oy: y0 });
       await compositeSvg(base, paintedMask, svg, x0, y0, x1 - x0, y1 - y0, false, roofMask);
     }
+
+    runQa(x14, y14, base, paintedMask, feats, waterMask);
 
     if (feats.length === 0 && exposedSlabs.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
@@ -552,6 +594,11 @@ async function runWorker(A) {
       await processCell(x14, y14);
     }
   }));
+
+  if (A.qa) {
+    const detail = [...qaIssueCounts.entries()].map(([k, v]) => k + "=" + v).join(" ") || "none";
+    console.log(`[qa] cells=${qaCells} flagged=${qaFlagged} issues: ${detail}`);
+  }
 
   hdr.writeUInt32LE(tilesWritten, 0);
   fs.writeSync(sfd, hdr, 0, 4, 0);

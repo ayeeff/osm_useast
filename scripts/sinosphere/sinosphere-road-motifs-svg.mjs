@@ -1,22 +1,21 @@
 #!/usr/bin/env node
 // scripts/sinosphere/sinosphere-road-motifs-svg.mjs
-// Renders Chinese architectural road motifs across ALL road classes in a 1024x1024 cell:
+// Renders Chinese architectural road motifs from a world-anchored multi-cell
+// road graph. Every motif is positioned by world coordinates so clipped tile
+// edges receive matching halves in both neighbouring cells.
 //   1. Vermilion & gold intersection medallions (回纹 / 祥云 road emblems) on junctions
 //   2. Street-crossing red lantern garlands (红灯笼串) strung over avenues & neighborhood streets
 //   3. Boulevard vermilion lantern lamp posts flanking primary/secondary/tertiary roads
 //   4. Neighborhood-scaled Paifang entrance archways (牌坊) on collector/arterial roads (even outside CBD)
-
+import {
+  combineLineLayers, sampleSegmentsWorld, collectNodesFromSegments, hashU32, hash01,
+} from "../lib/world_layout.mjs";
+import { buildStreetLifeSvg } from "../lib/street_life_svg.mjs";
 import { makePaifangGateSvg } from "./sinosphere-paifang-svg.mjs";
 
 const M = {
-  ink: "#231f19",
-  red: "#d43326",
-  redBright: "#e84130",
-  lacquer: "#a35042",
-  gold: "#f1c87a",
-  brass: "#d8ae63",
-  cream: "#f8efca",
-  jade: "#45a787",
+  ink: "#231f19", red: "#d43326", redBright: "#e84130", lacquer: "#a35042",
+  gold: "#f1c87a", brass: "#d8ae63", cream: "#f8efca", jade: "#45a787",
 };
 
 const f1 = (n) => String(Math.round(n * 10) / 10);
@@ -42,122 +41,128 @@ function hitsAnyBuilding(x, y, feats) {
   }
   return false;
 }
+function bboxNearViewport(s, cellPx, margin) {
+  return Math.max(s.ax, s.bx) >= -margin && Math.min(s.ax, s.bx) <= cellPx + margin &&
+    Math.max(s.ay, s.by) >= -margin && Math.min(s.ay, s.by) <= cellPx + margin;
+}
 
 const ROAD_CLASSES = new Set(["motorway", "trunk", "primary", "secondary", "tertiary", "residential", "living_street", "unclassified"]);
 const MAJOR_CLASSES = new Set(["primary", "secondary", "tertiary"]);
-const ROAD_SPAN = {
-  motorway: 24, trunk: 22, primary: 20, secondary: 17, tertiary: 14,
-  residential: 10, living_street: 9, unclassified: 11,
-};
+const ROAD_SPAN = { motorway: 24, trunk: 22, primary: 20, secondary: 17, tertiary: 14, residential: 10, living_street: 9, unclassified: 11 };
 
-// Build a single 1024x1024 SVG containing Chinese road motifs across all roads in the cell.
+function pickSpaced(items, minDist, keyFn) {
+  const sorted = [...items].sort((a, b) => (a.score ?? 0) - (b.score ?? 0));
+  const chosen = [];
+  for (const c of sorted) {
+    if (chosen.some((g) => Math.hypot(g.x - c.x, g.y - c.y) < minDist)) continue;
+    chosen.push(c);
+  }
+  return chosen;
+}
+
 export function buildSinosphereRoadMotifsSvg(segLayer, feats, opts = {}) {
+  if (!segLayer && !opts.layers) return null;
+  const cellPx = opts.cellPx || 1024;
+  const originX = opts.originX || 0;
+  const originY = opts.originY || 0;
+  if (opts.layers) segLayer = combineLineLayers(opts.layers, cellPx);
   if (!segLayer) return null;
-  const sc = 1024 / segLayer.extent;
-  const margin = opts.margin ?? 18;
+  const sc = cellPx / (segLayer.extent || cellPx);
+  const salt = hashU32(0x5701, cellPx, 0x9e);
   const existingGates = opts.existingGates || [];
 
-  const medallions = [];
-  const garlands = [];
-  const lampPairs = [];
-  const neighGates = [];
-
-  // Track road node degrees to identify true intersections for Chinese medallions
-  const nodeDeg = new Map();
   const segments = [];
-
   for (let i = 0; i < segLayer.length; i++) {
     const ft = segLayer.feature(i);
-    if (ft.type !== 2) continue;
+    if (!ft || ft.type !== 2) continue;
     const p = ft.properties || {};
     if (p.subtype !== "road" || !ROAD_CLASSES.has(p.class)) continue;
     if (typeof p.road_flags === "string" && p.road_flags.includes("is_tunnel")) continue;
     const cls = p.class;
     const span = ROAD_SPAN[cls] || 12;
+    const major = MAJOR_CLASSES.has(cls);
     const geom = ft.loadGeometry();
     for (const line of geom) {
-      for (let k = 0; k < line.length; k++) {
-        const px = line[k].x * sc, py = line[k].y * sc;
-        if (px >= margin && px <= 1024 - margin && py >= margin && py <= 1024 - margin) {
-          const nk = `${Math.round(px / 5)},${Math.round(py / 5)}`;
-          const rec = nodeDeg.get(nk) || { x: px, y: py, deg: 0, major: false };
-          rec.deg++;
-          if (MAJOR_CLASSES.has(cls)) rec.major = true;
-          nodeDeg.set(nk, rec);
-        }
-      }
       for (let k = 0; k < line.length - 1; k++) {
         const ax = line[k].x * sc, ay = line[k].y * sc;
         const bx = line[k + 1].x * sc, by = line[k + 1].y * sc;
         const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy);
-        if (len < 16) continue;
-        segments.push({ ax, ay, bx, by, dx, dy, len, cls, span });
+        if (len < 8) continue;
+        segments.push({ ax, ay, bx, by, dx, dy, len, cls, span, major });
       }
     }
   }
+  if (!segments.length) return null;
+  const near = segments.filter((s) => bboxNearViewport(s, cellPx, 250));
+  if (!near.length) return null;
+  const nodes = collectNodesFromSegments(segments, cellPx, originX, originY, 5);
 
-  // 1) Intersection Chinese lattice medallions (回纹 / vermilion-gold diamond-circle inlays)
-  for (const rec of nodeDeg.values()) {
-    if (rec.deg < 3) continue;
-    if (medallions.length >= 28) break;
-    if (medallions.some(m => Math.hypot(m.x - rec.x, m.y - rec.y) < 72)) continue;
+  // 1) Intersection Chinese lattice medallions
+  const medallions = [];
+  const candNodes = nodes.filter((n) => n.deg >= 3 && n.x >= -8 && n.x <= cellPx + 8 && n.y >= -8 && n.y <= cellPx + 8)
+    .map((n) => ({
+      x: n.x, y: n.y, r: n.major ? 7.5 : 5.2, major: n.major,
+      score: hashU32(Math.round(n.x + originX), Math.round(n.y + originY), salt ^ 0x1),
+    }));
+  for (const rec of pickSpaced(candNodes, 72)) {
     if (hitsAnyBuilding(rec.x, rec.y, feats)) continue;
-    medallions.push({ x: rec.x, y: rec.y, r: rec.major ? 7.5 : 5.2, major: rec.major });
+    medallions.push(rec);
   }
 
-  // 2) Walk road segments for:
-  //    - Neighborhood Paifang gates on major streets (spaced >= 210px)
-  //    - Red lantern garlands strung across ALL streets (spaced >= 68px)
-  //    - Boulevard lantern posts along major streets (spaced >= 48px)
-  const allGateCenters = existingGates.map(g => ({ x: g.x, y: g.y }));
+  // 2) Paifang gates, red lantern garlands and boulevard lamp posts.
+  const allGateCenters = existingGates.map((g) => ({ x: g.x, y: g.y }));
+  const neighGates = [];
+  const gateCandidates = sampleSegmentsWorld(near.filter((s) => s.major && s.len >= 20), 216, cellPx, originX, originY, 16)
+    .filter((p) => p.x > 40 && p.x < cellPx - 40 && p.y > 40 && p.y < cellPx - 40)
+    .map((p) => ({
+      x: p.x, y: p.y,
+      px: (() => { let px = -p.uy, py = p.ux; if (px < 0 || (Math.abs(px) < 1e-4 && py < 0)) { px = -px; py = -py; } return px; })(),
+      py: (() => { let px = -p.uy, py = p.ux; if (px < 0 || (Math.abs(px) < 1e-4 && py < 0)) { px = -px; py = -py; } return py; })(),
+      spanPx: p.seg.cls === "primary" ? 23 : p.seg.cls === "secondary" ? 19 : 16,
+      hpx: p.seg.cls === "primary" ? 14 : 12,
+      score: hashU32(Math.round(p.wx), Math.round(p.wy), salt ^ 0x2),
+    }))
+    .filter((g) => !hitsAnyBuilding(g.x, g.y, feats));
+  for (const g of pickSpaced(gateCandidates, 210)) {
+    if (allGateCenters.some((c) => Math.hypot(c.x - g.x, c.y - g.y) < 190)) continue;
+    if (neighGates.some((c) => Math.hypot(c.x - g.x, c.y - g.y) < 205)) continue;
+    neighGates.push(g);
+    allGateCenters.push({ x: g.x, y: g.y });
+  }
 
-  // Prioritize major roads first so they get Paifang gates and boulevard lamps cleanly
-  segments.sort((a, b) => (MAJOR_CLASSES.has(b.cls) ? 1 : 0) - (MAJOR_CLASSES.has(a.cls) ? 1 : 0) || b.len - a.len);
-
-  for (const s of segments) {
-    const ux = s.dx / s.len, uy = s.dy / s.len;
-    let px = -uy, py = ux;
+  // Garlands every ~58/78px, lamp posts every ~48px on major curbs.
+  const garlandCandidates = [
+    ...sampleSegmentsWorld(near.filter((s) => s.major), 58, cellPx, originX, originY, 14),
+    ...sampleSegmentsWorld(near.filter((s) => !s.major), 78, cellPx, originX, originY, 14),
+  ].map((p) => {
+    let px = -p.uy, py = p.ux;
     if (px < 0 || (Math.abs(px) < 1e-4 && py < 0)) { px = -px; py = -py; }
-    const isMajor = MAJOR_CLASSES.has(s.cls);
-    const step = isMajor ? 58 : 78;
-    const nSteps = Math.max(1, Math.floor(s.len / step));
-
-    for (let j = 0; j < nSteps; j++) {
-      const t = (j + 0.5) / nSteps;
-      const mx = s.ax + s.dx * t, my = s.ay + s.dy * t;
-      if (mx < margin || mx > 1024 - margin || my < margin || my > 1024 - margin) continue;
-      if (hitsAnyBuilding(mx, my, feats)) continue;
-
-      // Neighborhood Paifang gate on major roads (even outside skyscraper CBD!)
-      if (isMajor && neighGates.length < 4 && mx > 40 && mx < 984 && my > 40 && my < 984) {
-        if (!allGateCenters.some(g => Math.hypot(g.x - mx, g.y - my) < 210)) {
-          const gate = {
-            x: mx, y: my, px, py,
-            spanPx: s.cls === "primary" ? 23 : s.cls === "secondary" ? 19 : 16,
-            hpx: s.cls === "primary" ? 14 : 12,
-          };
-          neighGates.push(gate);
-          allGateCenters.push({ x: mx, y: my });
-          continue;
-        }
-      }
-
-      // Red lantern garland crossing the road
-      const minGarlandDist = isMajor ? 56 : 74;
-      if (garlands.length < 85 && !garlands.some(g => Math.hypot(g.x - mx, g.y - my) < minGarlandDist) &&
-          !allGateCenters.some(g => Math.hypot(g.x - mx, g.y - my) < 36)) {
-        garlands.push({ x: mx, y: my, px, py, span: s.span, major: isMajor });
-      } else if (isMajor && lampPairs.length < 65 && !lampPairs.some(l => Math.hypot(l.x - mx, l.y - my) < 42)) {
-        lampPairs.push({ x: mx, y: my, px, py, span: s.span });
-      }
-    }
-  }
+    return {
+      x: p.x, y: p.y, px, py, span: p.seg.span, major: p.seg.major,
+      score: hashU32(Math.round(p.wx), Math.round(p.wy), salt ^ 0x3),
+      wx: Math.round(p.wx), wy: Math.round(p.wy),
+    };
+  }).filter((g) => g.x >= -8 && g.x <= cellPx + 8 && g.y >= -8 && g.y <= cellPx + 8 && !hitsAnyBuilding(g.x, g.y, feats));
+  // deterministic spacing selection anchored by world hash score
+  const garlands = pickSpaced(garlandCandidates, 48);
+  const lampCandidates = sampleSegmentsWorld(near.filter((s) => s.major), 48, cellPx, originX, originY, 12)
+    .map((p) => {
+      let px = -p.uy, py = p.ux;
+      if (px < 0 || (Math.abs(px) < 1e-4 && py < 0)) { px = -px; py = -py; }
+      return {
+        x: p.x, y: p.y, px, py, span: p.seg.span,
+        score: hashU32(Math.round(p.wx), Math.round(p.wy), salt ^ 0x4),
+      };
+    })
+    .filter((l) => l.x >= 4 && l.x <= cellPx - 4 && l.y >= 4 && l.y <= cellPx - 4 &&
+      !hitsAnyBuilding(l.x, l.y, feats) &&
+      !garlands.some((g) => Math.hypot(g.x - l.x, g.y - l.y) < 24));
+  const lampPairs = pickSpaced(lampCandidates, 42);
 
   if (!medallions.length && !garlands.length && !lampPairs.length && !neighGates.length) return null;
+  const out = ['<svg xmlns="http://www.w3.org/2000/svg" width="' + cellPx + '" height="' + cellPx + '" viewBox="0 0 ' + cellPx + ' ' + cellPx + '">'];
 
-  const out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
-
-  // Layer 1: Flat road surface Chinese medallions (drawn under aerial garlands/gates)
+  // Layer 1: road surface medallions
   for (const md of medallions) {
     const { x, y, r } = md;
     out.push('<circle cx="' + f1(x) + '" cy="' + f1(y) + '" r="' + f1(r) + '" fill="' + M.lacquer + '" fill-opacity="0.62" stroke="' + M.gold + '" stroke-opacity="0.82" stroke-width="1.0"/>');
@@ -166,7 +171,7 @@ export function buildSinosphereRoadMotifsSvg(segLayer, feats, opts = {}) {
     out.push('<path d="M' + f1(x - d) + "," + f1(y) + "L" + f1(x) + "," + f1(y - d) + "L" + f1(x + d) + "," + f1(y) + "L" + f1(x) + "," + f1(y + d) + 'Z" fill="' + M.gold + '" fill-opacity="0.85"/>');
   }
 
-  // Layer 2: Boulevard vermilion lantern lamp posts on both curbs
+  // Layer 2: lamp posts
   for (const lp of lampPairs) {
     const half = lp.span * 0.52;
     for (const side of [-1, 1]) {
@@ -179,19 +184,20 @@ export function buildSinosphereRoadMotifsSvg(segLayer, feats, opts = {}) {
     }
   }
 
-  // Layer 2b: Weeping willow / jade cypress trees along major boulevards (matching out_4x4_sinosphere_post.png)
-  for (let i = 0; i < lampPairs.length; i += 2) {
-    const lp = lampPairs[i];
-    const half = lp.span * 0.62;
-    const tx = lp.x + lp.px * (i % 4 === 0 ? 1 : -1) * half;
-    const ty = lp.y + lp.py * (i % 4 === 0 ? 1 : -1) * half;
-    if (tx < 8 || tx > 1016 || ty < 8 || ty > 1016 || hitsAnyBuilding(tx, ty, feats)) continue;
+  // Layer 2b: world-anchored boulevard trees
+  const treePts = sampleSegmentsWorld(near.filter((s) => s.major), 116, cellPx, originX, originY, 10);
+  for (const p of treePts) {
+    let px = -p.uy, py = p.ux;
+    if (px < 0 || (Math.abs(px) < 1e-4 && py < 0)) { px = -px; py = -py; }
+    const side = hash01(Math.round(p.wx), Math.round(p.wy), salt ^ 0x5) < 0.5 ? -1 : 1;
+    const tx = p.x + px * side * (p.seg.span * 0.62), ty = p.y + py * side * (p.seg.span * 0.62);
+    if (tx < -8 || tx > cellPx + 8 || ty < -8 || ty > cellPx + 8 || hitsAnyBuilding(tx, ty, feats)) continue;
     out.push('<circle cx="' + f1(tx + 1.0) + '" cy="' + f1(ty + 1.3) + '" r="3.6" fill="' + M.ink + '" fill-opacity="0.28"/>');
     out.push('<circle cx="' + f1(tx) + '" cy="' + f1(ty) + '" r="3.6" fill="#6b9648" stroke="' + M.ink + '" stroke-opacity="0.45" stroke-width="0.45"/>');
     out.push('<circle cx="' + f1(tx - 1.0) + '" cy="' + f1(ty - 1.0) + '" r="1.7" fill="#a8c962" fill-opacity="0.88"/>');
   }
 
-  // Layer 3: Street-crossing Red Lantern Garlands (红灯笼串)
+  // Layer 3: garlands
   for (const g of garlands) {
     const half = g.span * 0.56;
     const liftH = g.major ? 7.5 : 5.8;
@@ -200,11 +206,9 @@ export function buildSinosphereRoadMotifsSvg(segLayer, feats, opts = {}) {
     const tLx = xL - 0.16 * liftH, tLy = yL - liftH;
     const tRx = xR - 0.16 * liftH, tRy = yR - liftH;
     const midX = (tLx + tRx) * 0.5, midY = (tLy + tRy) * 0.5 + 1.6;
-    // Slender vermilion poles on each side + catenary string
     out.push('<path d="M' + f1(xL) + "," + f1(yL) + "L" + f1(tLx) + "," + f1(tLy) + "M" + f1(xR) + "," + f1(yR) + "L" + f1(tRx) + "," + f1(tRy) + '" stroke="' + M.ink + '" stroke-width="1.3" stroke-linecap="round"/>');
     out.push('<path d="M' + f1(xL) + "," + f1(yL) + "L" + f1(tLx) + "," + f1(tLy) + "M" + f1(xR) + "," + f1(yR) + "L" + f1(tRx) + "," + f1(tRy) + '" stroke="' + M.red + '" stroke-width="0.65" stroke-linecap="round"/>');
     out.push('<path d="M' + f1(tLx) + "," + f1(tLy) + "Q" + f1(midX) + "," + f1(midY) + " " + f1(tRx) + "," + f1(tRy) + '" fill="none" stroke="' + M.ink + '" stroke-opacity="0.75" stroke-width="0.65"/>');
-    // Glowing red lanterns along the garland
     const nLan = g.major ? 5 : 3;
     const lanR = g.major ? 1.55 : 1.25;
     for (let k = 1; k <= nLan; k++) {
@@ -216,11 +220,11 @@ export function buildSinosphereRoadMotifsSvg(segLayer, feats, opts = {}) {
     }
   }
 
-  // Layer 4: Neighborhood Paifang entrance archways (牌坊)
-  for (const gate of neighGates) {
-    out.push(stripSvg(makePaifangGateSvg(gate, { w: 1024, h: 1024, ox: 0, oy: 0 })));
-  }
+  // Layer 4: neighborhood Paifang archways
+  for (const gate of neighGates) out.push(stripSvg(makePaifangGateSvg(gate, { w: cellPx, h: cellPx, ox: 0, oy: 0 })));
 
+  const life = buildStreetLifeSvg("sinosphere", near, nodes, feats, { cellPx, originX, originY });
+  if (life.svg) out.push(life.svg);
   out.push("</svg>");
   return {
     svg: out.join(""),

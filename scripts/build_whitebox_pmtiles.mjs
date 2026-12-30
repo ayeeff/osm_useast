@@ -34,6 +34,7 @@ import {
   CreateMultipartUploadCommand, UploadPartCommand, CompleteMultipartUploadCommand, AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
 import { PmtilesSpoolWriter } from "./lib/pmtiles_v3_spool_writer.mjs";
+import { hashU32, hash01 } from "./lib/world_layout.mjs";
 import { WHITEBOX_SCHEMA_VERSION, makeWhiteboxVersion } from "./lib/style_versions.mjs";
 
 const WB_PROFILE = process.env.WB_PROFILE === "1";
@@ -337,12 +338,13 @@ function enhanceGroundV2(buf, x14, y14, satRaw = null) {
     if ((mx < 75 || (b > r + 10 && mx < 115)) && vegAvg[i] > 0.30) { cls[i] = 2; veg[i] = 1; }
     else if (mx < 65 && waterAvg[i] > 0.30) { cls[i] = 1; water[i] = 1; }
   }
+  // World-coordinate noise: does not reset at z14 cell edges, so adjacent cells
+  // sample one continuous texture field instead of producing a tone step.
   const hashNoise = (x, y) => {
-    let h = (Math.imul(x * 374761393 + y * 668265263 + x14 * 7919 + y14 * 104729, 1274126177)) >>> 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
-    return (((h ^ (h >>> 16)) >>> 0) / 4294967295) - 0.5;
+    const wx = x14 * 1024 + x * 2;
+    const wy = y14 * 1024 + y * 2;
+    return hash01(wx, wy, 0x6e01) - 0.5;
   };
-  let vegCount = 0;
   for (let y = 0; y < H; y++) {
     const y2 = y >> 3;
     for (let x = 0; x < W; x++) {
@@ -360,7 +362,6 @@ function enhanceGroundV2(buf, x14, y14, satRaw = null) {
           buf[o + ch] = Math.max(0, Math.min(255, Math.round(col + ripple + (orig[ch] - 125) * 0.08)));
         }
       } else if (c === 2) {
-        vegCount++;
         if (satRaw) {
           const sr = satRaw[o], sg = satRaw[o + 1], sb = satRaw[o + 2];
           const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
@@ -425,48 +426,60 @@ function enhanceGroundV2(buf, x14, y14, satRaw = null) {
       }
     }
   }
-  // tree canopies scattered inside vegetation areas (guided by real satellite woodland/hedgerow darkness when available)
-  const rng = mulberry32(hashInt(x14 * 13 + 1, y14 * 17 + 9));
-  const nTrees = satRaw
-    ? Math.min(18000, Math.round(vegCount / 22))
-    : Math.min(9000, Math.round(vegCount / 42));
-  for (let k = 0; k < nTrees; k++) {
-    const x = rng() * W, y = rng() * H;
-    const pi = Math.floor(y) * W + Math.floor(x);
-    if (cls[pi] !== 2) { rng(); rng(); continue; }
-    const radRoll = rng(), tint = rng();
-    if (satRaw) {
-      const so = pi * 3;
-      const sr = satRaw[so], sg = satRaw[so + 1], sb = satRaw[so + 2];
-      const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
-      const soilMix = Math.max(0, Math.min(1, ((sr - sg + 6) / 34) * Math.max(0, Math.min(1, (sLum - 45) / 55))));
-      if (soilMix > 0.32) continue; // keep dirt tracks, clearings & ploughed fields open
-      const forestProb = Math.max(0.015, Math.min(1, (78 - sLum) / 48));
-      if (rng() > forestProb) continue;
-      const deepness = Math.max(0, Math.min(1, (65 - sLum) / 40));
-      const rad = 1.9 + radRoll * (2.4 + deepness * 1.4);
-      stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [36, 54, 30], 0.32);
-      const cr = Math.round((56 + tint * 28) + (1 - deepness) * 24);
-      const cg = Math.round((86 + tint * 28) + (1 - deepness) * 28);
-      const cb = Math.round((46 + tint * 16) + (1 - deepness) * 14);
-      stampDisc(buf, x, y, rad, [cr, cg, cb], 0.88);
-      stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [cr + 34, cg + 34, cb + 20], 0.30);
-    } else {
-      const rad = 1.8 + radRoll * 2.6;
-      stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [50, 70, 38], 0.28);
-      stampDisc(buf, x, y, rad, [84 + tint * 32, 118 + tint * 28, 60 + tint * 16], 0.86);
-      stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [144, 170, 100], 0.34);
+  // World-grid tree canopies inside vegetation. Candidate positions and all
+  // jitter/acceptance rolls are hashes of world coordinates rather than a
+  // per-cell sequence, so tree density is uniform across cell boundaries.
+  const step = satRaw ? 2.8 : 4.2;
+  const worldX0 = x14 * 1024, worldY0 = y14 * 1024;
+  const gxStart = Math.floor(worldX0 / step) * step;
+  const gyStart = Math.floor(worldY0 / step) * step;
+  for (let wy = gyStart; wy < worldY0 + H; wy += step) {
+    const ly = wy - worldY0;
+    if (ly < 1 || ly >= H - 1) continue;
+    for (let wx = gxStart; wx < worldX0 + W; wx += step) {
+      const lx = wx - worldX0;
+      if (lx < 1 || lx >= W - 1) continue;
+      const x = lx + (hash01(Math.round(wx), Math.round(wy), 0x7101) - 0.5) * step;
+      const y = ly + (hash01(Math.round(wx), Math.round(wy), 0x7102) - 0.5) * step;
+      const pi = Math.floor(y) * W + Math.floor(x);
+      if (pi < 0 || pi >= N || cls[pi] !== 2) continue;
+      const radRoll = hash01(Math.round(wx), Math.round(wy), 0x7103);
+      const tint = hash01(Math.round(wx), Math.round(wy), 0x7104);
+      if (satRaw) {
+        const so = pi * 3;
+        const sr = satRaw[so], sg = satRaw[so + 1], sb = satRaw[so + 2];
+        const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+        const soilMix = Math.max(0, Math.min(1, ((sr - sg + 6) / 34) * Math.max(0, Math.min(1, (sLum - 45) / 55))));
+        if (soilMix > 0.32) continue; // keep dirt tracks, clearings & ploughed fields open
+        const forestProb = Math.max(0.015, Math.min(1, (78 - sLum) / 48));
+        if (hash01(Math.round(wx), Math.round(wy), 0x7105) > forestProb * 0.55) continue;
+        const deepness = Math.max(0, Math.min(1, (65 - sLum) / 40));
+        const rad = 1.9 + radRoll * (2.4 + deepness * 1.4);
+        stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [36, 54, 30], 0.32);
+        const cr = Math.round((56 + tint * 28) + (1 - deepness) * 24);
+        const cg = Math.round((86 + tint * 28) + (1 - deepness) * 28);
+        const cb = Math.round((46 + tint * 16) + (1 - deepness) * 14);
+        stampDisc(buf, x, y, rad, [cr, cg, cb], 0.88);
+        stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [cr + 34, cg + 34, cb + 20], 0.30);
+      } else {
+        if (hash01(Math.round(wx), Math.round(wy), 0x7105) > 0.32) continue;
+        const rad = 1.8 + radRoll * 2.6;
+        stampDisc(buf, x - rad * 0.45, y - rad * 0.45, rad * 0.95, [50, 70, 38], 0.28);
+        stampDisc(buf, x, y, rad, [84 + tint * 32, 118 + tint * 28, 60 + tint * 16], 0.86);
+        stampDisc(buf, x + rad * 0.25, y + rad * 0.25, rad * 0.45, [144, 170, 100], 0.34);
+      }
     }
   }
   return buf;
 }
-function gradeV2(buf) {
-  let hs = 1234567;
-  const rnd = () => { hs = (Math.imul(hs ^ (hs >>> 15), 2246822519) + 374761393) | 0; hs ^= hs >>> 13; hs = Math.imul(hs, 1274126177) | 0; hs ^= hs >>> 16; return ((hs >>> 0) / 4294967295) - 0.5; };
+function gradeV2(buf, x14 = 0, y14 = 0) {
+  // Grain is a function of world pixel coordinates, not a per-cell PRNG stream,
+  // so cell boundaries do not introduce a grain-pattern discontinuity.
   for (let i = 0; i < buf.length; i += 3) {
     const r = buf[i], g = buf[i + 1], b = buf[i + 2];
     const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-    const grain = rnd() * 6;
+    const px = (i / 3) % 1024, py = Math.floor((i / 3) / 1024);
+    const grain = (hash01(x14 * 1024 + px, y14 * 1024 + py, 0x6a1b) - 0.5) * 6;
     const rr = (lum + (r - lum) * 0.76) * 0.85 + 2.5 + grain;
     const gg = (lum + (g - lum) * 0.78) * 0.845 + 1.2 + grain;
     const bb = (lum + (b - lum) * 0.80) * 0.82 + 1.0 + grain;
@@ -1341,7 +1354,7 @@ async function renderCell(x14, y14) {
   if (WB_PROFILE) profAdd("cell.svgBuild", tnow() - tSvg0);
   const tRast0 = tnow();
   const raw1024 = await sharp(groundFinal, { raw: { width: 1024, height: 1024, channels: 3 } }).composite([{ input: Buffer.from(svg) }]).removeAlpha().raw().toBuffer();
-  if (LOOKV2) gradeV2(raw1024);
+  if (LOOKV2) gradeV2(raw1024, x14, y14);
   if (WB_PROFILE) profAdd("cell.svgRasterize", tnow() - tRast0);
   return { raw1024, kept: kept.length, blobs: totalBlobs, scrubbed: totalScrubbed, svgBytes: svg.length };
 }

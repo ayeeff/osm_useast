@@ -86,18 +86,21 @@ export function buildRoofMask(feats, W = 1024, H = 1024) {
 // Select building-to-building skybridge / canopy-walk pairs between tall CBD towers.
 // Strictly rejects any bridge whose lifted span crosses over any building roof.
 export function selectCbdSkybridges(feats, opts = {}) {
+  const size = opts.size ?? 1024;
   const minTallHgt = opts.minTallHgt ?? 28;
-  const minCellTall = opts.minCellTall ?? 8;
+  const minCellTall = opts.minCellTall ?? 0;
   const maxBridges = opts.maxBridges ?? 42;
   const minSpacing = opts.minSpacing ?? 40;
-  const margin = opts.margin ?? 18;
-  const roofMask = opts.roofMask || buildRoofMask(feats, 1024, 1024);
+  // Keep a safe interior margin so a bridge (and its deck crop) never gets cut
+  // by a cell boundary; both tower anchors must also sit inside the same cell.
+  const margin = opts.margin ?? 48;
+  const roofMask = opts.roofMask || buildRoofMask(feats, size, size);
 
   const tall = feats.filter(
     (f) => f.hgt >= minTallHgt && f.rings && f.rings[0] &&
-      f.cx >= margin && f.cx <= 1024 - margin && f.cy >= margin && f.cy <= 1024 - margin
+      f.cx >= margin && f.cx <= size - margin && f.cy >= margin && f.cy <= size - margin
   );
-  if (tall.length < minCellTall) return [];
+  if (minCellTall > 0 && tall.length < minCellTall) return [];
 
   tall.sort((a, b) => b.hgt - a.hgt);
   const pool = tall.slice(0, 180);
@@ -114,7 +117,9 @@ export function selectCbdSkybridges(feats, opts = {}) {
       if (gap < 14 || gap > 140) continue;
 
       const mx = (a.x + b.x) * 0.5, my = (a.y + b.y) * 0.5;
-      if (mx < margin || mx > 1024 - margin || my < margin || my > 1024 - margin) continue;
+      if (mx < margin || mx > size - margin || my < margin || my > size - margin) continue;
+      if (a.x < margin || a.x > size - margin || a.y < margin || a.y > size - margin) continue;
+      if (b.x < margin || b.x > size - margin || b.y < margin || b.y > size - margin) continue;
 
       // Try 2 elevation candidates (50% and 35% of shorter tower) to find a completely roof-free street span
       const baseH = Math.min(A.hpx, B.hpx);
@@ -128,8 +133,8 @@ export function selectCbdSkybridges(feats, opts = {}) {
           const t = s / 10;
           const px = Math.round(axL + (bxL - axL) * t);
           const py = Math.round(ayL + (byL - ayL) * t);
-          if (px < 0 || px >= 1024 || py < 0 || py >= 1024) { roofHits = 99; break; }
-          if (roofMask[py * 1024 + px]) roofHits++;
+          if (px < 0 || px >= size || py < 0 || py >= size) { roofHits = 99; break; }
+          if (roofMask[py * size + px]) roofHits++;
         }
         if (roofHits === 0) { bridgeH = candH; break; }
       }

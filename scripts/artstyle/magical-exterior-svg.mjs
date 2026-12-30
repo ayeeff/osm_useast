@@ -127,11 +127,11 @@ export function makeExteriorSvg(seed, spec) {
   const theme = spec.theme || null;
   const rStyle = theme?.roofStyle || "";
   const base = use === "sporting" ? pick([M.cream, M.parchment, M.stone], rnd)
-    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS, rnd);
+    : theme?.walls ? pick(theme.walls, rnd) : pick(WALL_SETS, rnd);
   const rRoll = rnd();
   // Restrict verdigris-copper domes to true landmarks / large civic buildings so domes feel regal, not noisy
   const isCopper = use === "commercial" ? (areaPx >= 360 && rRoll < 0.38) : rStyle === "dome" ? (areaPx >= 320 && rRoll < 0.32) : (hpx >= 24 && areaPx >= 360 && rRoll < 0.25);
-  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : (isCopper ? pick(ROOF_COPPER, rnd) : rRoll < 0.65 ? pick(ROOF_TERRA, rnd) : pick(ROOF_SLATE, rnd));
+  const roofCol = theme?.roofs ? pick(theme.roofs, rnd) : (isCopper ? pick(ROOF_COPPER, rnd) : rRoll < 0.65 ? pick(ROOF_TERRA, rnd) : pick(ROOF_SLATE, rnd));
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [], roofOut = [];

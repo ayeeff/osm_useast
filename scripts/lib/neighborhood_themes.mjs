@@ -3,6 +3,7 @@
 // (so specific neighborhoods win over enclosing boroughs/counties), and maps each neighborhood
 // deterministically to a cohesive per-district color swatch + roof style for all 5 art styles.
 import { GetObjectCommand } from "@aws-sdk/client-s3";
+import { hashU32 } from "./world_layout.mjs";
 
 function hashStr(s) {
   let h = 2166136261 >>> 0;
@@ -247,4 +248,22 @@ export function getNeighborhoodTheme(style, neigh) {
   const list = STYLE_DISTRICT_THEMES[style];
   if (!list || !list.length) return null;
   return list[neigh.hash % list.length];
+}
+
+// Spatial fallback for cities whose neighborhoods.json is empty or missing
+// (e.g. Atlanta currently ships a 42-byte empty FeatureCollection). Uses a
+// coarse ~1.5 km world grid so blocks in the same district share one palette
+// instead of each building sampling the entire style palette.
+export function getDistrictFallbackTheme(style, lon, lat) {
+  const list = STYLE_DISTRICT_THEMES[style];
+  if (!list || !list.length) return null;
+  const latRad = (lat * Math.PI) / 180;
+  const gx = Math.floor((lon * 111320 * Math.cos(latRad)) / 1500);
+  const gy = Math.floor((lat * 111320) / 1500);
+  const h = hashU32(gx, gy, hashStr(style + "|district-fallback"));
+  return list[h % list.length];
+}
+
+export function getDistrictTheme(style, neigh, lon, lat) {
+  return getNeighborhoodTheme(style, neigh) || getDistrictFallbackTheme(style, lon, lat);
 }

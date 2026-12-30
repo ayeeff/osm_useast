@@ -14,6 +14,16 @@ export const STYLE_VERSIONS = {
   cyberpunk: "cyberpunk-v7",
 };
 
+// FLUX-ground hybrid archives (`<slug>-<style>-flux.pmtiles`) keep their own version line so
+// bumping them never marks the live non-flux <slug>-<style>.pmtiles archives as stale.
+export const FLUX_GROUND_VERSION = "flux-v1";
+
+export const FLUX_STYLE_VERSIONS = Object.fromEntries(
+  Object.entries(STYLE_VERSIONS).map(([style, v]) => [style, `${v}-${FLUX_GROUND_VERSION}`]),
+);
+
+export const fluxStyleVersion = (style) => FLUX_STYLE_VERSIONS[style] || `${style}-${FLUX_GROUND_VERSION}`;
+
 export const ALL_STYLES = Object.keys(STYLE_VERSIONS);
 
 export function cleanEtag(etag) {

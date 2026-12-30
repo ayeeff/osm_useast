@@ -120,3 +120,28 @@ export function gradeBaseGround(base, style, W = 1024, H = 1024) {
     }
   }
 }
+
+// Per-style strength (<= 0.15) for the light colour grade applied to FLUX photoreal ground.
+export const FLUX_GROUND_GRADE_STRENGTH = {
+  isometric: 0.06,
+  sinosphere: 0.12,
+  rainforest: 0.10,
+  magical: 0.12,
+  cyberpunk: 0.15,
+};
+
+// Light per-style grade for FLUX photoreal ground (--flux-ground): mixes every pixel toward the
+// full signature grade above by at most 15% so water/parks/roads stay photoreal (warm for
+// isometric/sinosphere/magical, lush for rainforest, cool/teal for cyberpunk). Never use the full
+// gradeBaseGround on FLUX pixels — it re-tints the whole photoreal ground.
+export function gradeFluxGround(base, style, W = 1024, H = 1024, strength = null) {
+  if (!base || !style) return;
+  const raw = strength == null ? FLUX_GROUND_GRADE_STRENGTH[style] : Number(strength);
+  const s = Math.max(0, Math.min(0.15, Number.isFinite(raw) ? raw : 0));
+  if (!(s > 0)) return;
+  const n = W * H;
+  const graded = Buffer.from(base.subarray(0, n * 3));
+  gradeBaseGround(graded, style, W, H);
+  const iw = 1 - s;
+  for (let i = 0; i < n * 3; i++) base[i] = clamp255(base[i] * iw + graded[i] * s);
+}

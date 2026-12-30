@@ -25,12 +25,13 @@ import { makeSinosphereExteriorSvg, detectExposedSlabs, makePagodaRoofOnlySvg } 
 import { selectCbdGateSites, makePaifangGateSvg } from "./sinosphere-paifang-svg.mjs";
 import { buildSinosphereRoadMotifsSvg } from "./sinosphere-road-motifs-svg.mjs";
 import { selectCbdSkybridges, buildRoofMask, makeChongqingCrystalBridgeSvg } from "../artstyle/cbd-skybridges-svg.mjs";
-import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
+import { STYLE_VERSIONS, extractWhiteboxStamp, fluxStyleVersion, cleanEtag } from "../lib/style_versions.mjs";
 import { loadNeighborhoodIndex, pixelToLonLat, getDistrictTheme } from "../lib/neighborhood_themes.mjs";
 import { combineLineLayers } from "../lib/world_layout.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
 import { writePmtilesV3 } from "../lib/whitebox_diff.mjs";
-import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
+import { gradeBaseGround, gradeFluxGround } from "../lib/style_ground_grade.mjs";
+import { FLUX_GROUND_SCHEMA, openFluxGround, headFluxGround, fluxBaseForCell, whiteboxWaterMask, blendWaterLock } from "../lib/flux_ground_base.mjs";
 import { computePreGradeWaterMask, computeCellQa } from "../lib/render_quality.mjs";
 
 sharp.concurrency(2);
@@ -40,7 +41,7 @@ const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazona
 const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/transportation.pmtiles";
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: Math.max(2, Math.floor(os.cpus().length / 2)), cellsFile: "", shardKey: "", qa: true, qaStrict: false };
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, limitCells: 0, concurrency: Math.max(2, Math.floor(os.cpus().length / 2)), cellsFile: "", shardKey: "", qa: true, qaStrict: false, fluxGround: false, fluxGroundPath: "", force: false, sampleDir: "", noUpload: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -55,6 +56,11 @@ function parseArgs(argv) {
     else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || Math.max(2, Math.floor(os.cpus().length / 2))); i++; }
     else if (k === "--cells-file") { a.cellsFile = v; i++; }
     else if (k === "--shard-key") { a.shardKey = v; i++; }
+    else if (k === "--flux-ground") { a.fluxGround = true; if (v && !v.startsWith("-")) { a.fluxGroundPath = v; i++; } }
+    else if (k === "--ground-pmtiles") { a.fluxGround = true; a.fluxGroundPath = v; i++; }
+    else if (k === "--force") a.force = true;
+    else if (k === "--sample-dir") { a.sampleDir = v; i++; }
+    else if (k === "--no-upload") a.noUpload = true;
     else if (k === "--no-qa") a.qa = false;
     else if (k === "--qa-strict") a.qaStrict = true;
     else if (k === "--worker") a.worker = true;
@@ -302,6 +308,8 @@ async function runWorker(A) {
   const pmWB = new PMTiles(wbSrc);
   const pmB = new PMTiles(new HttpsSource(OVERTURE_URL));
   const pmT = new PMTiles(new HttpsSource(OVERTURE_TRANS_URL));
+  const flux = A.fluxGround ? await openFluxGround(A.slug, s3, { localPath: A.fluxGroundPath, tmpDir }) : null;
+  if (A.fluxGround) console.log(flux ? `[flux] using FLUX ground ${flux.etag || flux.file}` : `[flux] WARNING: ${A.slug}-flux-ground.pmtiles unavailable - falling back to whitebox ground`);
   const neighIdx = await loadNeighborhoodIndex(s3, BUCKET, A.slug);
   const ovCache = new LruMap(36);
   const transCache = new LruMap(64);
@@ -488,9 +496,20 @@ async function runWorker(A) {
     }
     feats.sort((a, b) => a.hgt - b.hgt);
 
-    const paintedMask = new Uint8Array(1024 * 1024);
     const waterMask = computePreGradeWaterMask(base, 1024, 1024);
-    gradeBaseGround(base, "sinosphere");
+    // FLUX photoreal ground: swap ONLY the base raster (buildings/water mask were computed from whitebox).
+    let fluxUsed = false;
+    if (flux) {
+      const fluxRaw = await fluxBaseForCell(flux.pm, x14, y14);
+      if (fluxRaw) {
+        blendWaterLock(fluxRaw, base, waterMask);
+        fluxRaw.copy(base);
+        gradeFluxGround(base, "sinosphere");
+        fluxUsed = true;
+      }
+    }
+    const paintedMask = new Uint8Array(1024 * 1024);
+    if (!fluxUsed) gradeBaseGround(base, "sinosphere");
     if (feats.length > 0) {
       // Chunk buildings so each rasterized SVG stays under librsvg's 1,000,000-element XML limit
       // (dense cells such as Bogota can exceed it in one document). Chunks are composited in the
@@ -516,7 +535,8 @@ async function runWorker(A) {
     }
 
     // Exposed flat-grey whitebox structures -> Chinese pagoda roofs
-    const exposedSlabs = detectExposedSlabs(base, paintedMask, 1024, 1024);
+    // Exposed grey slab detection reads flat grey pixels; FLUX pavement is photoreal, so skip it on FLUX cells.
+    const exposedSlabs = fluxUsed ? [] : detectExposedSlabs(base, paintedMask, 1024, 1024);
     if (exposedSlabs.length > 0) {
       const slabParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
       for (const slab of exposedSlabs) {
@@ -572,7 +592,7 @@ async function runWorker(A) {
 
     runQa(x14, y14, base, paintedMask, feats, waterMask);
 
-    if (feats.length === 0 && exposedSlabs.length === 0) {
+    if (!fluxUsed && feats.length === 0 && exposedSlabs.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
     } else {
       const encoded = await Promise.all(srcTiles.map(async (t) => {
@@ -583,6 +603,11 @@ async function runWorker(A) {
         const webp = await img.webp({ quality: A.quality, effort: 2 }).toBuffer();
         return { x: t.x, y: t.y, webp };
       }));
+      if (A.sampleDir) {
+        fs.mkdirSync(A.sampleDir, { recursive: true });
+        for (const e of encoded) fs.writeFileSync(path.join(A.sampleDir, `${A.slug}-z15-${e.x}-${e.y}.webp`), e.webp);
+        console.log(`[sample] ${A.slug} ${x14}/${y14} flux=${fluxUsed} feats=${feats.length} -> ${encoded.length} tiles in ${A.sampleDir}`);
+      }
       for (const e of encoded) appendTile(e.x, e.y, e.webp);
     }
     doneCells++;
@@ -606,8 +631,10 @@ async function runWorker(A) {
   fs.writeSync(sfd, hdr, 0, 4, 0);
   fs.closeSync(sfd);
   wbSrc.close();
+  if (flux) flux.close();
 
   const shardKey = A.shardKey || `tmp/sinosphere-build/${A.slug}/${A.runId}/part-${A.part}.bin`;
+  if (A.noUpload) { console.log(`[part ${A.part}] --no-upload: ${tilesWritten} tiles kept local (job done, flux=${Boolean(flux)})`); return; }
   console.log(`[part ${A.part}] uploading ${tilesWritten} tiles (${(fs.statSync(shardPath).size / 1e6).toFixed(1)} MB) -> r2:${BUCKET}/${shardKey} (slabs=${totalSlabs}, gates=${totalGates}, elapsed=${((Date.now() - tStart) / 1000).toFixed(0)}s)`);
   await uploadR2File(s3, shardKey, shardPath);
 }
@@ -635,7 +662,20 @@ async function runAssemble(A) {
   const wbPath = path.join(tmpDir, "whitebox.pmtiles");
   const srcKey = `data/${A.slug}-2d/${A.slug}-whitebox-topdown.pmtiles`;
   const wbStamp = extractWhiteboxStamp(await headOrNull(s3, srcKey)) || { version: "", etag: "" };
-  const styleVer = STYLE_VERSIONS.sinosphere;
+  const styleVer = A.fluxGround ? fluxStyleVersion("sinosphere") : STYLE_VERSIONS.sinosphere;
+  const suffix = A.fluxGround ? "-flux" : "";
+  const destKey = `data/${A.slug}-2d/${A.slug}-sinosphere${suffix}.pmtiles`;
+  let fluxHead = null;
+  if (A.fluxGround) {
+    fluxHead = await headFluxGround(s3, A.slug, BUCKET);
+    if (!fluxHead) throw new Error(`FLUX ground archive missing/invalid for ${A.slug} (data/${A.slug}-2d/${A.slug}-flux-ground.pmtiles)`);
+    const cur = await headOrNull(s3, destKey);
+    const cm = cur?.Metadata || {};
+    if (!A.force && cm["flux-ground-etag"] === fluxHead.etag && cleanEtag(cm["source-whitebox-etag"]) === wbStamp.etag) {
+      console.log(`[assemble] skip ${destKey}: already built for flux_ground_etag=${fluxHead.etag} source_whitebox_etag=${wbStamp.etag}`);
+      return;
+    }
+  }
   console.log(`[assemble] downloading source header/archive r2:${BUCKET}/${srcKey}`);
   await downloadR2(s3, srcKey, wbPath);
   const { header: srcH, z15, otherTiles } = await enumerateSourceTiles(wbPath);
@@ -677,15 +717,18 @@ async function runAssemble(A) {
   const sorted = [...tileIndex.values()].sort((a, b) => a.tileId - b.tileId);
   const entries = sorted.map(t => ({ tileId: t.tileId, length: t.length, file: t.file, srcOffset: t.offset }));
   const meta = {
-    name: `${A.slug}-sinosphere`, format: "webp", type: "baselayer",
+    name: `${A.slug}-sinosphere${suffix}`, format: "webp", type: "baselayer",
     minzoom: String(srcH.minZoom), maxzoom: String(srcH.maxZoom),
     version: styleVer,
     style_version: styleVer,
     source_whitebox_version: wbStamp.version,
     source_whitebox_etag: wbStamp.etag,
-    description: `${A.slug}-whitebox-topdown re-skinned in Sinosphere 58-color palette with Chinese pagoda roofs (swept concave eaves, upturned horns, ribbed tiles, multi-tier tower crowns), Overture building+building_part merging, exposed grey slab pagoda roofing, and Chinese road motifs (seed ${A.seed})`,
+    ...(A.fluxGround ? { ground_source: FLUX_GROUND_SCHEMA, flux_ground_etag: fluxHead.etag } : {}),
+    description: A.fluxGround
+      ? `${A.slug} hybrid: FLUX photoreal ground (z14 flux-ground-2x2-v1, upsampled 2x) + Sinosphere 58-color pagoda roofs, Paifang gates, road motifs and decor from whitebox-topdown (seed ${A.seed})`
+      : `${A.slug}-whitebox-topdown re-skinned in Sinosphere 58-color palette with Chinese pagoda roofs (swept concave eaves, upturned horns, ribbed tiles, multi-tier tower crowns), Overture building+building_part merging, exposed grey slab pagoda roofing, and Chinese road motifs (seed ${A.seed})`,
   };
-  const outPath = path.join(tmpDir, `${A.slug}-sinosphere.pmtiles`);
+  const outPath = path.join(tmpDir, `${A.slug}-sinosphere${suffix}.pmtiles`);
   const dStats = writePmtilesV3(outPath, srcH, entries, meta);
   console.log(`[assemble] wrote ${outPath} (${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB, ${dStats.totalTiles} tiles, ${dStats.uniqueTiles} unique, dedup saved ${(dStats.savedBytes / 1e6).toFixed(1)} MB)`);
 
@@ -703,7 +746,6 @@ async function runAssemble(A) {
   console.log(`[assemble] verified PMTiles v3: tiles=${vh.numAddressedTiles}, name=${vm.name}`);
 
   // Mandatory pre-patch backup before overwriting live R2 target
-  const destKey = `data/${A.slug}-2d/${A.slug}-sinosphere.pmtiles`;
   if (await headExists(s3, destKey)) {
     const ymd = new Date().toISOString().slice(0, 10).replace(/-/g, "");
     const backupKey = `backups/pmtiles/${ymd}/${A.slug}-sinosphere.pmtiles`;
@@ -716,6 +758,7 @@ async function runAssemble(A) {
     "style-version": styleVer,
     "source-whitebox-version": wbStamp.version,
     "source-whitebox-etag": wbStamp.etag,
+    ...(A.fluxGround ? { "ground-source": FLUX_GROUND_SCHEMA, "flux-ground-etag": fluxHead.etag } : {}),
   });
   console.log(`[assemble] uploaded r2:${BUCKET}/${destKey}`);
 
@@ -728,6 +771,9 @@ async function runAssemble(A) {
 
 async function main() {
   const A = parseArgs(process.argv.slice(2));
+  // Local sampling mode: `--slug <s> --flux-ground --limit-cells N [--sample-dir out]` without
+  // --worker/--assemble runs shard 0/1 in-process and never uploads.
+  if (!A.worker && !A.assemble && (A.limitCells > 0 || A.sampleDir || A.fluxGround)) { A.worker = true; A.part = 0; A.parts = 1; A.noUpload = true; }
   if (A.worker) await runWorker(A);
   else if (A.assemble) await runAssemble(A);
   else { console.error("Specify --worker or --assemble"); process.exit(1); }

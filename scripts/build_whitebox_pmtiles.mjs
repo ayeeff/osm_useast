@@ -21,6 +21,7 @@
  *     [--overture-url URL]
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import https from "node:https";
 import { execFileSync } from "node:child_process";
@@ -37,6 +38,8 @@ import { PmtilesSpoolWriter } from "./lib/pmtiles_v3_spool_writer.mjs";
 import { hashU32, hash01 } from "./lib/world_layout.mjs";
 import { WHITEBOX_SCHEMA_VERSION, makeWhiteboxVersion } from "./lib/style_versions.mjs";
 
+sharp.concurrency(2);
+
 const WB_PROFILE = process.env.WB_PROFILE === "1";
 const PROF = {};
 const profAdd = (k, ms) => { PROF[k] = (PROF[k] || 0) + ms; };
@@ -52,7 +55,7 @@ const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 24 });
 
 function parseArgs(argv) {
   const out = {
-    city: "", workDir: "work/whitebox", concurrency: 6, quality: 74, gap: 2.2,
+    city: "", workDir: "work/whitebox", concurrency: Math.max(2, Math.floor(os.cpus().length / 2)), quality: 74, gap: 2.2,
     upload: false, force: false, limit: 0, only: "", z14box: null, proxyinput: "", satellite: "", localBuildings: "",
     overtureUrl: OVERTURE_BUILDINGS_URL, noInfills: false, parts: 0, partIndex: -1,
     view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
@@ -63,7 +66,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--city") out.city = argv[++i];
     else if (a === "--work-dir") out.workDir = argv[++i];
-    else if (a === "--concurrency") out.concurrency = Math.max(1, Number(argv[++i]) || 6);
+    else if (a === "--concurrency") out.concurrency = Math.max(1, Number(argv[++i]) || Math.max(2, Math.floor(os.cpus().length / 2)));
     else if (a === "--quality") out.quality = Math.max(40, Math.min(100, Number(argv[++i]) || 74));
     else if (a === "--gap") out.gap = Math.max(0, Number(argv[++i]));
     else if (a === "--upload") out.upload = true;
@@ -1371,7 +1374,7 @@ async function worker() {
     for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
       const buf = await sharp(res.raw1024, { raw: { width: 1024, height: 1024, channels: 3 } })
         .extract({ left: qx * 512, top: qy * 512, width: 512, height: 512 })
-        .webp({ quality: args.quality, effort: 6 }).toBuffer();
+        .webp({ quality: args.quality, effort: 2 }).toBuffer();
       spool.add(15, x14 * 2 + qx, y14 * 2 + qy, buf);
     }
     if (WB_PROFILE) profAdd("cell.webpEncode4", tnow() - tEnc0);

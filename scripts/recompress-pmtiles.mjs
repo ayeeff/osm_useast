@@ -2,8 +2,8 @@
 // scripts/recompress-pmtiles.mjs
 // Fast Option A recompress + SHA-256 tile deduplication for existing R2 globe PMTiles.
 // Transcodes tiles in-place without re-rasterizing Overture buildings:
-//   - whitebox-topdown: 512px WebP q=70 effort=4 + SHA-256 dedup (~25-30% smaller)
-//   - styled (isometric/sinosphere/rainforest/magical/cyberpunk): 384px WebP q=74 effort=4 + dedup (~60% smaller)
+//   - whitebox-topdown: 512px WebP q=70 effort=2 + SHA-256 dedup (~25-30% smaller)
+//   - styled (isometric/sinosphere/rainforest/magical/cyberpunk): 384px WebP q=74 effort=2 + dedup (~60% smaller)
 // Preserves all R2 custom version metadata, creates mandatory pre-patch R2 backup before overwrite,
 // and skips archives that already carry the matching `recompress-profile` metadata or did not shrink.
 import fs from "node:fs";
@@ -17,6 +17,8 @@ import { Upload } from "@aws-sdk/lib-storage";
 import { PmtilesSpoolWriter } from "./lib/pmtiles_v3_spool_writer.mjs";
 import { FdSource, indexPmtiles } from "./lib/whitebox_diff.mjs";
 
+sharp.concurrency(2);
+
 const BUCKET = process.env.R2_BUCKET || "globe";
 const ALL_TARGETS = ["whitebox", "isometric", "sinosphere", "rainforest", "magical", "cyberpunk"];
 
@@ -27,8 +29,8 @@ function parseArgs(argv) {
     wbQuality: 70,
     styleQuality: 74,
     styleTileSize: 384,
-    effort: 4,
-    concurrency: 12,
+    effort: 2,
+    concurrency: Math.max(2, Math.floor(os.cpus().length / 2)),
     force: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -42,8 +44,8 @@ function parseArgs(argv) {
     } else if (k === "--wb-quality") { a.wbQuality = Math.max(40, Math.min(95, Number(v) || 70)); i++; }
     else if (k === "--style-quality") { a.styleQuality = Math.max(40, Math.min(95, Number(v) || 74)); i++; }
     else if (k === "--style-tile-size") { a.styleTileSize = Math.max(256, Math.min(512, Number(v) || 384)); i++; }
-    else if (k === "--effort") { a.effort = Math.max(0, Math.min(6, Number(v) || 4)); i++; }
-    else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 12); i++; }
+    else if (k === "--effort") { a.effort = Math.max(0, Math.min(6, Number(v) || 2)); i++; }
+    else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || Math.max(2, Math.floor(os.cpus().length / 2))); i++; }
     else if (k === "--force") a.force = true;
   }
   if (!a.slugs.length) throw new Error("Usage: node scripts/recompress-pmtiles.mjs --slugs <city1,city2> [--targets whitebox,isometric,...]");

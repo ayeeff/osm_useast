@@ -2,8 +2,8 @@ name: Recompress & Deduplicate PMTiles (Fast Option A)
 
 # Fast in-place WebP recompress + SHA-256 tile deduplication across existing R2 globe PMTiles.
 # Skips Overture re-rasterization (~10x faster than full rebuild):
-#   - whitebox-topdown: 512px WebP q=70 effort=4 + dedup (~25-30% smaller)
-#   - styled (isometric/sinosphere/rainforest/magical/cyberpunk): 384px WebP q=74 effort=4 + dedup (~60% smaller)
+#   - whitebox-topdown: 512px WebP q=70 effort=2 + dedup (~25-30% smaller)
+#   - styled (isometric/sinosphere/rainforest/magical/cyberpunk): 384px WebP q=74 effort=2 + dedup (~60% smaller)
 
 on:
   workflow_dispatch:
@@ -110,6 +110,6 @@ jobs:
             --wb-quality "${{ inputs.wb_quality }}" \
             --style-quality "${{ inputs.style_quality }}" \
             --style-tile-size "${{ inputs.style_tile_size }}" \
-            --effort 4 \
+            --effort 2 \
             --concurrency 12 \
             $FORCE_FLAG

@@ -28,12 +28,14 @@ import { gradeBaseGround } from "../lib/style_ground_grade.mjs";
 import { buildStyleRoadMotifsSvg } from "../lib/style_road_motifs_svg.mjs";
 import { computeCellQa } from "../lib/render_quality.mjs";
 
+sharp.concurrency(2);
+
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
 const OVERTURE_TRANS_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/transportation.pmtiles";
 
 function parseArgs(argv) {
-  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, concurrency: 4, cellsFile: "", shardKey: "", qa: true, qaStrict: false };
+  const a = { slug: "newyork", part: -1, parts: 16, runId: "local", seed: 11, quality: 74, tileSize: 384, worker: false, assemble: false, chunk: 3, concurrency: Math.max(2, Math.floor(os.cpus().length / 2)), cellsFile: "", shardKey: "", qa: true, qaStrict: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i], v = argv[i + 1];
     if (k === "--slug") { a.slug = v.toLowerCase(); i++; }
@@ -44,7 +46,7 @@ function parseArgs(argv) {
     else if (k === "--quality") { a.quality = Number(v); i++; }
     else if (k === "--tile-size") { a.tileSize = Math.max(256, Math.min(512, Number(v) || 384)); i++; }
     else if (k === "--chunk") { a.chunk = Number(v); i++; }
-    else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || 4); i++; }
+    else if (k === "--concurrency") { a.concurrency = Math.max(1, Number(v) || Math.max(2, Math.floor(os.cpus().length / 2))); i++; }
     else if (k === "--cells-file") { a.cellsFile = v; i++; }
     else if (k === "--shard-key") { a.shardKey = v; i++; }
     else if (k === "--no-qa") a.qa = false;
@@ -604,7 +606,7 @@ async function runWorker(A) {
         for (let yy = 0; yy < 512; yy++) compBase.copy(tbuf, yy * 512 * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512) * 3, ((t.qy * 512 + yy) * 1024 + t.qx * 512 + 512) * 3);
         let img = sharp(tbuf, { raw: { width: 512, height: 512, channels: 3 } });
         if (A.tileSize < 512) img = img.resize(A.tileSize, A.tileSize);
-        const webp = await img.webp({ quality: A.quality, effort: 6 }).toBuffer();
+        const webp = await img.webp({ quality: A.quality, effort: 2 }).toBuffer();
         return { x: t.x, y: t.y, webp };
       }));
       for (const e of encoded) appendTile(e.x, e.y, e.webp);

@@ -509,7 +509,7 @@ async function runWorker(A) {
     if (feats.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
     } else {
-      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" shape-rendering="crispEdges">'];
+      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
       for (const f of feats) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
         const theme = neighIdx ? getNeighborhoodTheme("isometric", neighIdx.lookup(lon, lat)) : null;

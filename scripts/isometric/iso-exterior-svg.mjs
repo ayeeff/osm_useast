@@ -42,7 +42,7 @@ function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 2
 function rgbToHex(r, g, b) { return "#" + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join(""); }
 function shade(hex, f) { const [r, g, b] = hexToRgb(hex); return rgbToHex(r * f, g * f, b * f); }
 function mix(a, b, t) { const A = hexToRgb(a), C = hexToRgb(b); return rgbToHex(A[0] + (C[0] - A[0]) * t, A[1] + (C[1] - A[1]) * t, A[2] + (C[2] - A[2]) * t); }
-const f1 = (n) => String(Math.round(n));
+const f1 = (n) => String(Math.round(n * 10) / 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pick = (arr, rnd) => arr[Math.floor(rnd() * arr.length)];
 
@@ -460,7 +460,7 @@ export function makeExteriorSvg(seed, spec) {
   under.push('<path d="' + roofD + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.4" stroke-linejoin="round"/>');
 
   const svg =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" shape-rendering="crispEdges">' +
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">' +
     under.join("") +
     mapPaths(wallFill) +
     mapPaths(winFill) +

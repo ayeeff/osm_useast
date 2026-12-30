@@ -1,23 +1,20 @@
 // scripts/isometric/iso-voxel-decor.mjs
-// Boxy / pixelated voxel decorations for the isometric style:
-// - Rectangular-prism voxel trees (top face + 2 shaded vertical faces + trunk) for parks & rooftops
+// Smooth-edged boxy geometric decorations for the isometric style:
+// - Sparse rectangular-prism trees (soft anti-aliased edges, 3-face shading, soft cast shadow)
 // - Tilted gridded rooftop solar panel arrays
-// - Boxy rooftop greenhouses / planter beds & HVAC blocks
-// - Parkland voxel-tree scatter directly from unpainted green ground pixels
+// - Boxy rooftop planter gardens with mini rectangular trees
+// - Sparse parkland tree scatter directly from unpainted green ground pixels
 
-const ri = (n) => String(Math.round(n));
+const f1 = (n) => String(Math.round(n * 10) / 10);
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
+// Harmonious, blended isometric tree palette (sage/emerald/teal + occasional warm amber-gold)
 const TREE_PALETTES = [
-  // Emerald & mint voxel greens
-  { top: "#42e38f", left: "#1eb368", right: "#117a49", trunk: "#6b4226" },
-  { top: "#5ce67e", left: "#2cb857", right: "#1a7d3a", trunk: "#6b4226" },
-  { top: "#38d9a9", left: "#16a085", right: "#0e6b5b", trunk: "#5e3a22" },
-  { top: "#7ae558", left: "#4cb334", right: "#2f7a20", trunk: "#6b4226" },
-  { top: "#2ec4b6", left: "#1a8f85", right: "#0f5c57", trunk: "#5c3b24" },
-  // Occasional vibrant accent voxel trees (magenta / coral / plum — like the voxel forest ref)
-  { top: "#ff5c93", left: "#cc2965", right: "#8a1643", trunk: "#593524" },
-  { top: "#f06595", left: "#b83264", right: "#7a1c42", trunk: "#593524" },
+  { top: "#73b87a", left: "#4d9157", right: "#346b3e", trunk: "#6e513b" },
+  { top: "#82c470", left: "#589c4a", right: "#3c7333", trunk: "#6e513b" },
+  { top: "#66b29a", left: "#428a75", right: "#2c6354", trunk: "#614835" },
+  { top: "#92c468", left: "#699c46", right: "#48732e", trunk: "#6e513b" },
+  { top: "#e3a94b", left: "#c4842f", right: "#945f1e", trunk: "#614835" },
 ];
 
 function mulberry32(a) {
@@ -29,152 +26,138 @@ function mulberry32(a) {
   };
 }
 
-// Draw a single boxy rectangular-prism voxel tree (sharp crispEdges, 3-face shading, thin trunk)
+// Draw a smooth anti-aliased boxy rectangular-prism tree (keeps rectangular prism shape, blends edges softly)
 export function drawVoxelTreeSvg(out, x, y, w, h, trunkH, rnd, greenOnly = false) {
-  const bx = Math.round(x), by = Math.round(y);
-  const bw = Math.max(3, Math.round(w));
-  const bh = Math.max(5, Math.round(h));
-  const th = Math.max(2, Math.round(trunkH));
-  const hw = Math.max(2, Math.round(bw * 0.5));
-  const dx = Math.max(1, Math.round(bw * 0.35));
-  const dy = Math.max(1, Math.round(bw * 0.28));
+  const bx = x, by = y;
+  const bw = Math.max(3.2, w);
+  const bh = Math.max(5.5, h);
+  const th = Math.max(2.2, trunkH);
+  const hw = bw * 0.5;
+  const dy = bw * 0.28;
 
   const palIdx = greenOnly
-    ? Math.floor(rnd() * 5)
-    : (rnd() < 0.82 ? Math.floor(rnd() * 5) : 5 + Math.floor(rnd() * 2));
+    ? Math.floor(rnd() * 4)
+    : (rnd() < 0.86 ? Math.floor(rnd() * 4) : 4);
   const pal = TREE_PALETTES[palIdx];
 
-  // Ground pixel shadow
-  out.push(`<rect x="${bx - 1}" y="${by - 1}" width="${bw + 2}" height="2" fill="#0d1712" fill-opacity="0.38"/>`);
-  // Trunk
-  out.push(`<rect x="${bx - 1}" y="${by - th}" width="2" height="${th}" fill="${pal.trunk}"/>`);
+  // Soft blended oval ground shadow (tilted along sun direction)
+  out.push(`<ellipse cx="${f1(bx + 1.8)}" cy="${f1(by + 0.6)}" rx="${f1(bw * 0.62)}" ry="${f1(bw * 0.30)}" fill="#1b261c" fill-opacity="0.24"/>`);
+  // Slim trunk
+  out.push(`<path d="M${f1(bx)},${f1(by)}L${f1(bx)},${f1(by - th)}" stroke="${pal.trunk}" stroke-width="1.3" stroke-linecap="round"/>`);
 
-  // Canopy prism bottom center at (bx, by - th)
+  // Rectangular prism canopy bottom center at (bx, by - th)
   const cy = by - th;
   const topY = cy - bh;
-  // Left shaded vertical face
-  const pLeft = `M${bx - hw},${cy - dy}L${bx},${cy}L${bx},${topY}L${bx - hw},${topY - dy}Z`;
-  // Right deeper-shaded vertical face
-  const pRight = `M${bx},${cy}L${bx + hw},${cy - dy}L${bx + hw},${topY - dy}L${bx},${topY}Z`;
-  // Bright diamond/rectangular top face
-  const pTop = `M${bx},${topY}L${bx - hw},${topY - dy}L${bx},${topY - dy * 2}L${bx + hw},${topY - dy}Z`;
+  const pLeft = `M${f1(bx - hw)},${f1(cy - dy)}L${f1(bx)},${f1(cy)}L${f1(bx)},${f1(topY)}L${f1(bx - hw)},${f1(topY - dy)}Z`;
+  const pRight = `M${f1(bx)},${f1(cy)}L${f1(bx + hw)},${f1(cy - dy)}L${f1(bx + hw)},${f1(topY - dy)}L${f1(bx)},${f1(topY)}Z`;
+  const pTop = `M${f1(bx)},${f1(topY)}L${f1(bx - hw)},${f1(topY - dy)}L${f1(bx)},${f1(topY - dy * 2)}L${f1(bx + hw)},${f1(topY - dy)}Z`;
 
-  out.push(`<path d="${pLeft}" fill="${pal.left}"/>`);
-  out.push(`<path d="${pRight}" fill="${pal.right}"/>`);
-  out.push(`<path d="${pTop}" fill="${pal.top}"/>`);
-  // Crisp pixel rim highlight on top edge
-  out.push(`<path d="M${bx - hw},${topY - dy}L${bx},${topY - dy * 2}L${bx + hw},${topY - dy}" fill="none" stroke="#ffffff" stroke-opacity="0.38" stroke-width="0.6"/>`);
+  // Subtle blended outer silhouette & smooth 3-face shading (no harsh jagged edges)
+  out.push(`<path d="${pLeft}" fill="${pal.left}" stroke="${pal.right}" stroke-opacity="0.28" stroke-width="0.45" stroke-linejoin="round"/>`);
+  out.push(`<path d="${pRight}" fill="${pal.right}" stroke="${pal.right}" stroke-opacity="0.28" stroke-width="0.45" stroke-linejoin="round"/>`);
+  out.push(`<path d="${pTop}" fill="${pal.top}" stroke="#ffffff" stroke-opacity="0.25" stroke-width="0.45" stroke-linejoin="round"/>`);
 }
 
-// Draw tilted gridded rooftop solar panel arrays (1 to 4 panels, crisp blue/violet grid cells)
+// Draw tilted gridded rooftop solar panel arrays (smooth anti-aliased edges, crisp rectangular shape)
 export function drawVoxelSolarArraySvg(out, rcX, rcY, rw, rh, rnd, ink = "#161713") {
   const minDim = Math.min(rw, rh);
   if (minDim < 7) return false;
-  const horiz = rw >= rh;
   const cols = rw >= 20 ? 2 : 1;
   const rows = rh >= 18 ? 2 : 1;
-  const pw = clamp(Math.round((rw * 0.56) / cols), 4, 11);
-  const ph = clamp(Math.round((rh * 0.48) / rows), 3, 9);
-  const gapX = 2, gapY = 2;
+  const pw = clamp((rw * 0.54) / cols, 4, 11);
+  const ph = clamp((rh * 0.46) / rows, 3, 9);
+  const gapX = 2.0, gapY = 2.0;
   const totW = cols * pw + (cols - 1) * gapX;
   const totH = rows * ph + (rows - 1) * gapY;
-  const x0 = Math.round(rcX - totW / 2);
-  const y0 = Math.round(rcY - totH / 2);
+  const x0 = rcX - totW / 2;
+  const y0 = rcY - totH / 2;
 
-  // Choose between cobalt-blue solar and magenta-tinted photovoltaic (inspired by reference image 2)
-  const useViolet = rnd() < 0.35;
-  const fillCol = useViolet ? "#6c4f99" : "#254d82";
-  const gridCol = useViolet ? "#d4b8ff" : "#8ec5f0";
-  const frameCol = "#e8e4dc";
+  const useViolet = rnd() < 0.30;
+  const fillCol = useViolet ? "#65528c" : "#2d527d";
+  const gridCol = useViolet ? "#cbb8eb" : "#99c4e8";
+  const frameCol = "#dfd9cf";
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       const x = x0 + c * (pw + gapX);
       const y = y0 + r * (ph + gapY);
-      // Support stand shadow
-      out.push(`<rect x="${x + 1}" y="${y + 1}" width="${pw}" height="${ph}" fill="${ink}" fill-opacity="0.42"/>`);
-      // Tilted panel body (slight isometric skew upward-left)
-      const p = `M${x},${y + ph}L${x + pw},${y + ph}L${x + pw - 1},${y}L${x - 1},${y}Z`;
-      out.push(`<path d="${p}" fill="${fillCol}" stroke="${frameCol}" stroke-width="0.7"/>`);
-      // Crisp solar cell grid lines
-      const midX = Math.round(x + pw * 0.5);
-      const midY = Math.round(y + ph * 0.5);
-      out.push(`<path d="M${midX},${y}L${midX},${y + ph}M${x},${midY}L${x + pw},${midY}" stroke="${gridCol}" stroke-opacity="0.75" stroke-width="0.5"/>`);
+      out.push(`<rect x="${f1(x + 0.8)}" y="${f1(y + 0.9)}" width="${f1(pw)}" height="${f1(ph)}" rx="0.4" fill="${ink}" fill-opacity="0.24"/>`);
+      const p = `M${f1(x)},${f1(y + ph)}L${f1(x + pw)},${f1(y + ph)}L${f1(x + pw - 0.9)},${f1(y)}L${f1(x - 0.9)},${f1(y)}Z`;
+      out.push(`<path d="${p}" fill="${fillCol}" stroke="${frameCol}" stroke-opacity="0.85" stroke-width="0.6" stroke-linejoin="round"/>`);
+      const midX = x + pw * 0.5 - 0.45, midY = y + ph * 0.5;
+      out.push(`<path d="M${f1(midX)},${f1(y)}L${f1(midX)},${f1(y + ph)}M${f1(x - 0.45)},${f1(midY)}L${f1(x + pw - 0.45)},${f1(midY)}" stroke="${gridCol}" stroke-opacity="0.60" stroke-width="0.45"/>`);
       if (pw >= 8) {
-        const q1 = Math.round(x + pw * 0.25), q3 = Math.round(x + pw * 0.75);
-        out.push(`<path d="M${q1},${y}L${q1},${y + ph}M${q3},${y}L${q3},${y + ph}" stroke="${gridCol}" stroke-opacity="0.45" stroke-width="0.4"/>`);
+        const q1 = x + pw * 0.25 - 0.45, q3 = x + pw * 0.75 - 0.45;
+        out.push(`<path d="M${f1(q1)},${f1(y)}L${f1(q1)},${f1(y + ph)}M${f1(q3)},${f1(y)}L${f1(q3)},${f1(y + ph)}" stroke="${gridCol}" stroke-opacity="0.35" stroke-width="0.35"/>`);
       }
     }
   }
   return true;
 }
 
-// Draw a boxy rooftop greenhouse / planter garden with tiny rectangular voxel trees inside
+// Draw a boxy rooftop planter garden with 1-2 smooth rectangular trees inside
 export function drawVoxelRooftopGardenSvg(out, rcX, rcY, rw, rh, rnd, ink = "#161713") {
   const minDim = Math.min(rw, rh);
   if (minDim < 8) return false;
-  const gw = clamp(Math.round(rw * 0.56), 5, 18);
-  const gh = clamp(Math.round(rh * 0.52), 5, 15);
-  const gx = Math.round(rcX - gw / 2), gy = Math.round(rcY - gh / 2);
+  const gw = clamp(rw * 0.54, 5, 18);
+  const gh = clamp(rh * 0.50, 5, 15);
+  const gx = rcX - gw / 2, gy = rcY - gh / 2;
 
-  // Planter box bed
-  out.push(`<rect x="${gx}" y="${gy}" width="${gw}" height="${gh}" fill="#3ca65c" stroke="${ink}" stroke-width="0.7"/>`);
-  out.push(`<rect x="${gx + 1}" y="${gy + 1}" width="${Math.max(1, gw - 2)}" height="${Math.max(1, gh - 2)}" fill="#52c46e"/>`);
+  out.push(`<rect x="${f1(gx)}" y="${f1(gy)}" width="${f1(gw)}" height="${f1(gh)}" rx="0.6" fill="#4f8c56" stroke="${ink}" stroke-opacity="0.42" stroke-width="0.55"/>`);
+  out.push(`<rect x="${f1(gx + 0.9)}" y="${f1(gy + 0.9)}" width="${f1(Math.max(1, gw - 1.8))}" height="${f1(Math.max(1, gh - 1.8))}" rx="0.4" fill="#63a866"/>`);
 
-  // 1-3 tiny boxy rectangular voxel trees on the rooftop garden
-  const nTrees = clamp(Math.floor((gw * gh) / 48) + 1, 1, 3);
+  const nTrees = clamp(Math.floor((gw * gh) / 90) + 1, 1, 2);
   for (let i = 0; i < nTrees; i++) {
-    const tx = gx + 2 + Math.round(rnd() * Math.max(1, gw - 4));
-    const ty = gy + 2 + Math.round(rnd() * Math.max(1, gh - 3));
-    drawVoxelTreeSvg(out, tx, ty, 3, 5 + Math.round(rnd() * 3), 2, rnd, true);
+    const tx = gx + 2 + rnd() * Math.max(1, gw - 4);
+    const ty = gy + 2 + rnd() * Math.max(1, gh - 3);
+    drawVoxelTreeSvg(out, tx, ty, 3.2, 5.2 + rnd() * 2.5, 2.0, rnd, true);
   }
   return true;
 }
 
-// Scatter boxy rectangular voxel trees across unpainted green parkland pixels in a 1024x1024 cell
+// Scatter SPARSE smooth rectangular-prism trees across unpainted green parkland pixels
 export function makeParklandVoxelTreesSvg(base, paintedMask, W = 1024, H = 1024, seed = 11) {
   const rnd = mulberry32((Math.imul(((seed >>> 0) || 1), 2654435761)) >>> 0);
-  const step = 15;
+  const step = 28;
   const trees = [];
 
   const isGreenPark = (x, y) => {
-    if (x < 4 || x >= W - 4 || y < 4 || y >= H - 4) return false;
-    const idx = y * W + x;
+    const xi = Math.round(x), yi = Math.round(y);
+    if (xi < 6 || xi >= W - 6 || yi < 6 || yi >= H - 6) return false;
+    const idx = yi * W + xi;
     if (paintedMask[idx]) return false;
     const r = base[idx * 3], g = base[idx * 3 + 1], b = base[idx * 3 + 2];
-    // Parkland green in whitebox-topdown: G clearly exceeds R and B, not dark road, not bright white
     return g >= 82 && g <= 195 && g > r + 8 && g > b + 14 && r < 165 && b < 135;
   };
 
-  for (let gy = 10; gy < H - 8; gy += step) {
-    for (let gx = 10; gx < W - 8; gx += step) {
-      const tx = gx + Math.round((rnd() - 0.5) * 9);
-      const ty = gy + Math.round((rnd() - 0.5) * 9);
-      // Require center + 4 surrounding sample points to be unpainted green parkland (avoids paths/roads/edges)
+  for (let gy = 14; gy < H - 12; gy += step) {
+    for (let gx = 14; gx < W - 12; gx += step) {
+      const tx = gx + (rnd() - 0.5) * 16;
+      const ty = gy + (rnd() - 0.5) * 16;
       if (!isGreenPark(tx, ty)) continue;
-      if (!isGreenPark(tx - 3, ty) || !isGreenPark(tx + 3, ty) || !isGreenPark(tx, ty - 3) || !isGreenPark(tx, ty + 3)) continue;
-      // Skip enclosed stadium playing fields (e.g. MCG cricket oval) by checking if buildings enclose all 4 cardinal directions within 52px
+      if (!isGreenPark(tx - 4, ty) || !isGreenPark(tx + 4, ty) || !isGreenPark(tx, ty - 4) || !isGreenPark(tx, ty + 4)) continue;
+      // Skip enclosed stadium playing fields (e.g. MCG cricket oval)
+      const xi = Math.round(tx), yi = Math.round(ty);
       let hitN = false, hitS = false, hitE = false, hitW = false;
-      for (let d = 8; d <= 52; d += 6) {
-        if (!hitN && ty - d >= 0 && paintedMask[(ty - d) * W + tx]) hitN = true;
-        if (!hitS && ty + d < H && paintedMask[(ty + d) * W + tx]) hitS = true;
-        if (!hitW && tx - d >= 0 && paintedMask[ty * W + (tx - d)]) hitW = true;
-        if (!hitE && tx + d < W && paintedMask[ty * W + (tx + d)]) hitE = true;
+      for (let d = 8; d <= 54; d += 6) {
+        if (!hitN && yi - d >= 0 && paintedMask[(yi - d) * W + xi]) hitN = true;
+        if (!hitS && yi + d < H && paintedMask[(yi + d) * W + xi]) hitS = true;
+        if (!hitW && xi - d >= 0 && paintedMask[yi * W + (xi - d)]) hitW = true;
+        if (!hitE && xi + d < W && paintedMask[yi * W + (xi + d)]) hitE = true;
       }
       if (hitN && hitS && hitE && hitW) continue;
-      // Sparse natural clumps (~38% density so open lawns stay readable!)
-      if (rnd() > 0.38) continue;
-      const w = 4 + Math.round(rnd() * 3);
-      const h = 7 + Math.round(rnd() * 8);
-      const th = 2 + Math.round(rnd() * 3);
-      trees.push({ x: tx, y: ty, w, h, th, s: rnd() });
+      // Tasteful sparse parkland density (~28% on a 28px grid -> ~4-5x fewer trees than before)
+      if (rnd() > 0.28) continue;
+      const w = 4.2 + rnd() * 2.6;
+      const h = 7.0 + rnd() * 6.5;
+      const th = 2.4 + rnd() * 2.6;
+      trees.push({ x: tx, y: ty, w, h, th });
     }
   }
 
   if (!trees.length) return "";
-  // Painter's algorithm: sort back-to-front by Y
   trees.sort((a, b) => a.y - b.y);
-  const out = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" shape-rendering="crispEdges">`];
+  const out = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`];
   for (const t of trees) {
     drawVoxelTreeSvg(out, t.x, t.y, t.w, t.h, t.th, rnd, false);
   }

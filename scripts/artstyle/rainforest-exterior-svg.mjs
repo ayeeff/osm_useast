@@ -67,7 +67,10 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
-  const base = pick(TIMBER_WALLS, rnd);
+  const theme = spec.theme || null;
+  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(TIMBER_WALLS, rnd);
+  const roofPalette = theme?.roofs || LEAF_SET;
+  const rStyle = theme?.roofStyle || "";
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), vineFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [], roofOut = [];
 
@@ -133,10 +136,20 @@ export function makeExteriorSvg(seed, spec) {
   // Warm honey-timber parapet outer frame
   roofOut.push('<path d="' + roofD + '" fill="' + mix(base, R.honey, 0.3) + '" fill-rule="evenodd" stroke="' + R.ink + '" stroke-width="0.95"/>');
   // Lush living green garden bed inside
-  roofOut.push('<path d="' + innerD + '" fill="' + R.leafBright + '" fill-rule="evenodd" stroke="' + R.leafDeep + '" stroke-width="0.8"/>');
+  const bedCol = pick(roofPalette, rnd);
+  roofOut.push('<path d="' + innerD + '" fill="' + bedCol + '" fill-rule="evenodd" stroke="' + R.leafDeep + '" stroke-width="0.8"/>');
+  if (rStyle === "terrace" && Math.min(rw, rh) >= 8) {
+    const midR = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.56, y: rcY + (p.y - rcY) * 0.56 - 1.5 })));
+    roofOut.push('<path d="' + ringsD(midR) + '" fill="' + mix(bedCol, R.leafLime, 0.28) + '" fill-rule="evenodd" stroke="' + R.honey + '" stroke-width="0.7"/>');
+  } else if (rStyle === "pitched" && Math.min(rw, rh) >= 6) {
+    const horiz = rw >= rh;
+    const hl = (horiz ? rw : rh) * 0.34;
+    roofOut.push('<path d="M' + f1(rcX - (horiz ? hl : 0)) + "," + f1(rcY - (horiz ? 0 : hl)) + "L" + f1(rcX + (horiz ? hl : 0)) + "," + f1(rcY + (horiz ? 0 : hl)) + '" stroke="' + R.honey + '" stroke-width="1.3" stroke-linecap="round"/>');
+  }
 
   const minDim = Math.min(rw, rh);
-  const hasSolar = minDim >= 8 && areaPx >= 110 && rnd() < 0.45;
+  const solarProb = rStyle === "solar" ? 0.85 : rStyle === "canopy" ? 0.15 : 0.45;
+  const hasSolar = minDim >= 8 && areaPx >= 110 && rnd() < solarProb;
   if (hasSolar) {
     // Deep-blue solar panel array with crisp pale grid lines (like rainforest_ref.jpg!)
     const sw2 = clamp(rw * 0.44, 4, 16), sh2 = clamp(rh * 0.40, 3.5, 13);

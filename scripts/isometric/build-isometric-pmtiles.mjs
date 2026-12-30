@@ -19,6 +19,7 @@ import { S3Client, GetObjectCommand, HeadObjectCommand, CopyObjectCommand, Delet
 import { Upload } from "@aws-sdk/lib-storage";
 import { makeExteriorSvg } from "./iso-exterior-svg.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
+import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
@@ -273,6 +274,7 @@ async function runWorker(A) {
   const wbSrc = new FdSource(wbPath);
   const pmWB = new PMTiles(wbSrc);
   const pmB = new PMTiles(new HttpsSource(OVERTURE_URL));
+  const neighIdx = await loadNeighborhoodIndex(s3, BUCKET, A.slug);
   const ovCache = new LruMap(36);
   const getLayer = (cx, cy) => {
     const key = `${cx}_${cy}`;
@@ -504,8 +506,10 @@ async function runWorker(A) {
     } else {
       const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
       for (const f of feats) {
+        const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
+        const theme = neighIdx ? getNeighborhoodTheme("isometric", neighIdx.lookup(lon, lat)) : null;
         svgParts.push(stripSvg(makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
-          w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt,
+          w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme,
         })));
       }
       svgParts.push("</svg>");

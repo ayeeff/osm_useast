@@ -122,10 +122,12 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
-  const base = pick(WALL_SETS, rnd);
+  const theme = spec.theme || null;
+  const rStyle = theme?.roofStyle || "";
+  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS, rnd);
   const rRoll = rnd();
-  const isCopper = (hpx >= 22 && rRoll < 0.45) || rRoll < 0.22;
-  const roofCol = isCopper ? pick(ROOF_COPPER, rnd) : rRoll < 0.65 ? pick(ROOF_TERRA, rnd) : pick(ROOF_SLATE, rnd);
+  const isCopper = rStyle === "dome" ? true : (hpx >= 22 && rRoll < 0.45) || rRoll < 0.22;
+  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : (isCopper ? pick(ROOF_COPPER, rnd) : rRoll < 0.65 ? pick(ROOF_TERRA, rnd) : pick(ROOF_SLATE, rnd));
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [], roofOut = [];
@@ -188,9 +190,9 @@ export function makeExteriorSvg(seed, spec) {
   // ---- Storybook Ghibli Roof (pitched terracotta/slate OR verdigris copper dome/clocktower spire) ----
   const rcX = cx + rdx, rcY = cy + rdy;
   const minDim = Math.min(rw, rh);
-  const apexH = clamp(minDim * 0.30, 3.5, 11.5);
+  const apexH = clamp(minDim * (rStyle === "steep" ? 0.42 : 0.30), 3.5, rStyle === "steep" ? 15.0 : 11.5);
 
-  if (isCopper && minDim >= 11 && areaPx >= 180 && rnd() < 0.50) {
+  if (isCopper && minDim >= 11 && areaPx >= 180 && rnd() < (rStyle === "dome" ? 0.78 : 0.50)) {
     // Oxidized verdigris-copper rotunda dome (like studioghibli_ref_master.jpg!)
     roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + M.parchment + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="0.9"/>');
     const dr = clamp(minDim * 0.36, 4.5, 12.5);

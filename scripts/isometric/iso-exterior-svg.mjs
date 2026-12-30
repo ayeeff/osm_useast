@@ -249,9 +249,10 @@ export function makeExteriorSvg(seed, spec) {
   else if (r0 < 0.60) cls = "brick";
   else if (r0 < 0.82) cls = "stone";
   else cls = "grey";
+  const theme = spec.theme || null;
   const masonry = cls !== "dark";
-  const base = pick(WALL_SETS[cls], rnd);
-  const roofCol = pick(ROOF_SETS[cls], rnd);
+  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS[cls], rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [];
@@ -354,12 +355,19 @@ export function makeExteriorSvg(seed, spec) {
   const rcX = cx + rdx, rcY = cy + rdy;
   const insetRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.87, y: rcY + (p.y - rcY) * 0.87 })));
   const minDim = Math.min(rw, rh);
-  const usePitched = hMeters < 35 && minDim >= 5 && areaPx >= 28 && areaPx <= 2600;
-  const green = !usePitched && masonry && rw >= 10 && rh >= 10 && rnd() < 0.10;
+  const rStyle = theme?.roofStyle || "";
+  const useMansard = rStyle === "mansard" && hMeters < 55 && minDim >= 7 && areaPx >= 48;
+  const usePitched = !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 45 : 35) && minDim >= 5 && areaPx >= 28 && areaPx <= 2600;
+  const green = !usePitched && !useMansard && masonry && rw >= 10 && rh >= 10 && rnd() < 0.10;
   const roofD = ringsD(roofRings), innerD = ringsD(insetRings);
 
-  if (usePitched) {
-    const pitchedCol = pick(PITCHED_ROOFS, rnd);
+  if (useMansard) {
+    const manCol = theme?.roofs ? pick(theme.roofs, rnd) : roofCol;
+    const capRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.68, y: rcY + (p.y - rcY) * 0.68 - 2.0 })));
+    roofOut.push('<path d="' + roofD + '" fill="' + shade(manCol, 0.78) + '" fill-rule="evenodd" stroke="' + B.ink + '" stroke-opacity="0.55" stroke-width="0.9" stroke-linejoin="round"/>');
+    roofOut.push('<path d="' + ringsD(capRings) + '" fill="' + mix(manCol, B.light, 0.22) + '" fill-rule="evenodd" stroke="' + shade(manCol, 0.55) + '" stroke-width="0.8" stroke-linejoin="round"/>');
+  } else if (usePitched) {
+    const pitchedCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(PITCHED_ROOFS, rnd);
     roofOut.push('<path d="' + roofD + '" fill="' + shade(pitchedCol, 0.75) + '" fill-rule="evenodd"/>');
     drawIsoPitchedRoof(roofOut, roofRings[0], rcX, rcY, pitchedCol, rnd);
   } else {

@@ -58,11 +58,13 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
+  const theme = spec.theme || null;
+  const rStyle = theme?.roofStyle || "";
   const cls = hpx >= 20 ? "tower" : rnd() < 0.65 ? "mid" : "metal";
-  const base = pick(WALL_SETS[cls], rnd);
-  const roofCol = pick(ROOF_SETS, rnd);
-  const accent = pick(NEON, rnd);
-  const accent2 = pick(NEON, rnd);
+  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS, rnd);
+  const accent = (theme?.neon && rnd() < 0.85) ? theme.neon[0] : pick(NEON, rnd);
+  const accent2 = theme?.neon ? pick(theme.neon, rnd) : pick(NEON, rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), neonFill = new Map(), baseFill = new Map();
   const wallQuads = [], lines = [], roofOut = [];
@@ -146,7 +148,7 @@ export function makeExteriorSvg(seed, spec) {
 
   const minDim = Math.min(rw, rh);
   // Ribbed cyber-dome on medium/large civic roofs (matching cyberpunk_ref_master.jpg!)
-  if (minDim >= 13 && areaPx >= 240 && rnd() < 0.22) {
+  if (minDim >= 13 && areaPx >= 240 && rnd() < (rStyle === "dome" ? 0.58 : 0.22)) {
     const dr = clamp(minDim * 0.30, 4.5, 11);
     roofOut.push('<circle cx="' + f1(rcX) + '" cy="' + f1(rcY) + '" r="' + f1(dr) + '" fill="' + C.steelBlue + '" stroke="' + C.ink + '" stroke-width="0.9"/>');
     roofOut.push('<ellipse cx="' + f1(rcX) + '" cy="' + f1(rcY) + '" rx="' + f1(dr * 0.55) + '" ry="' + f1(dr) + '" fill="none" stroke="' + C.pale + '" stroke-opacity="0.45" stroke-width="0.6"/>');
@@ -158,18 +160,18 @@ export function makeExteriorSvg(seed, spec) {
   }
 
   roofOut.push('<path d="' + roofD + '" fill="none" fill-rule="evenodd" stroke="' + C.ink + '" stroke-width="1.0" stroke-linejoin="round"/>');
-  if (rnd() < 0.55) {
+  if (rnd() < (rStyle === "grid" || rStyle === "brutalist" ? 0.85 : 0.55)) {
     roofOut.push('<path d="' + innerD + '" fill="none" fill-rule="evenodd" stroke="' + accent + '" stroke-opacity="0.55" stroke-width="0.55"/>');
   }
 
   // Tall tower setback + neon-lit antenna spire
-  if (hMeters >= 65 && areaPx >= 110) {
+  if (hMeters >= (rStyle === "spire" ? 45 : 65) && areaPx >= 110) {
     const fac = hMeters >= 140 ? 0.50 : 0.62;
     const pent = rings.map(r => r.map(p => ({ x: cx + (p.x - cx) * fac + rdx, y: cy + (p.y - cy) * fac + rdy - 3.5 })));
     roofOut.push('<path d="' + ringsD(pent) + '" fill="' + C.dark2 + '" fill-rule="evenodd" stroke="' + accent + '" stroke-width="0.85"/>');
-    if (hMeters >= 120) {
+    if (hMeters >= (rStyle === "spire" ? 75 : 120)) {
       roofOut.push('<path d="M' + f1(rcX) + "," + f1(rcY - 3) + "L" + f1(rcX - 2.0) + "," + f1(rcY - 17) + '" stroke="' + C.silver + '" stroke-width="1.3" stroke-linecap="round"/>');
-      roofOut.push('<circle cx="' + f1(rcX - 2.0) + '" cy="' + f1(rcY - 17) + '" r="1.4" fill="' + C.neonPink + '"/>');
+      roofOut.push('<circle cx="' + f1(rcX - 2.0) + '" cy="' + f1(rcY - 17) + '" r="1.4" fill="' + accent + '"/>');
     }
   }
 

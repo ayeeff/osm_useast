@@ -61,6 +61,7 @@ function parseArgs(argv) {
     view: "oblique", sunAz: 315, sunEl: 45, shadowOpacity: 0.32,
     wallPxPerM: 0.35, wallMinPx: 6, wallShift: 0.22, look: "v2",
     rebuildStyles: false, styleParts: 4, styleSeed: 11, styleQuality: 74,
+    useFluxGround: false, fluxGroundPath: "",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -93,6 +94,8 @@ function parseArgs(argv) {
     else if (a === "--style-parts") out.styleParts = Math.max(1, Number(argv[++i]) || 4);
     else if (a === "--style-seed") out.styleSeed = Number(argv[++i]) || 11;
     else if (a === "--style-quality") out.styleQuality = Math.max(40, Math.min(100, Number(argv[++i]) || 74));
+    else if (a === "--use-flux-ground") out.useFluxGround = true;
+    else if (a === "--flux-ground") { out.fluxGroundPath = argv[++i]; out.useFluxGround = true; }
   }
   if (!out.city) throw new Error("--city <slug> required");
   if (out.parts > 1 && !(out.partIndex >= 0 && out.partIndex < out.parts)) throw new Error("--parts N requires --part-index 0..N-1");
@@ -798,7 +801,33 @@ async function getBldLayer(tx, ty) {
   } catch { bldCache.delete(key); return null; }
 }
 
+// Optional FLUX.2 Klein photorealistic ground layer (data/<city>-2d/<city>-flux-ground.pmtiles)
+let pmFluxGround = null;
+if (args.useFluxGround) {
+  let fgPath = args.fluxGroundPath ? path.resolve(args.fluxGroundPath) : path.join(WORK_DIR, `${CITY}-flux-ground.pmtiles`);
+  if (!args.fluxGroundPath && !fs.existsSync(fgPath)) {
+    const fgKey = `data/${CITY}-2d/${CITY}-flux-ground.pmtiles`;
+    if (await existsInR2(fgKey)) {
+      console.log(`[${CITY}] downloading optional FLUX ground r2:${BUCKET}/${fgKey}...`);
+      await downloadR2(fgKey, fgPath);
+    }
+  }
+  if (fs.existsSync(fgPath)) {
+    pmFluxGround = new PMTiles(new FdSource(fgPath));
+    console.log(`[${CITY}] using FLUX.2 Klein photorealistic ground: ${fgPath}`);
+  }
+}
+
 async function getCellOriginal(tx, ty) {
+  if (pmFluxGround) {
+    try {
+      const ft = await pmFluxGround.getZxy(14, tx, ty);
+      if (ft && ft.data && ft.data.byteLength > 0) {
+        const { data } = await sharp(Buffer.from(ft.data)).resize(1024, 1024, { fit: "fill" }).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+        return data;
+      }
+    } catch {}
+  }
   const tiles = [];
   for (let qy = 0; qy < 2; qy++) for (let qx = 0; qx < 2; qx++) {
     let t; try { t = await pmProxy.getZxy(15, tx * 2 + qx, ty * 2 + qy); } catch { t = null; }

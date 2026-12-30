@@ -1,0 +1,90 @@
+name: Build Ground PMTiles (Building-Masked Conditioning Layer)
+
+# Stage 1 (ZERO paid APIs): builds data/<slug>-2d/<slug>-ground.pmtiles (z14 1024x1024 WebP)
+# for every city with whitebox-topdown.pmtiles in R2 globe. Masks out 100% of Overture buildings
+# to flat #78756f pads so Stage 2 FLUX.2 Klein renders ONLY water, forest, and land.
+
+on:
+  workflow_dispatch:
+    inputs:
+      cities:
+        description: "Optional comma-separated city slugs (empty = all cities in this repo)"
+        required: false
+        default: ""
+        type: string
+      batch_size:
+        description: "Cities per runner job"
+        required: false
+        default: "4"
+        type: string
+      force:
+        description: "Rebuild even if ground.pmtiles already matches current schema"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      batches_json: ${{ steps.make_plan.outputs.batches_json }}
+      has_batches: ${{ steps.make_plan.outputs.has_batches }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Plan city batches
+        id: make_plan
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8")).map(c => c.city);
+            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+            const selected = filter.length ? all.filter(c => filter.includes(c)) : all;
+            const bsz = Math.max(1, Number("${{ inputs.batch_size }}") || 4);
+            const batches = [];
+            for (let i = 0; i < selected.length; i += bsz) {
+              const slice = selected.slice(i, i + bsz);
+              batches.push({ id: `b${batches.length}`, slugs: slice.join(",") });
+            }
+            console.log(`Planned ${batches.length} batches for ${selected.length} cities`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `batches_json=${JSON.stringify(batches)}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_batches=${batches.length > 0}\n`);
+          '
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.has_batches == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        batch: ${{ fromJson(needs.plan.outputs.batches_json) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install deps
+        run: npm install --no-save --no-audit --no-fund sharp pmtiles @mapbox/vector-tile pbf @aws-sdk/client-s3 @aws-sdk/lib-storage
+      - name: Build ground.pmtiles batch ${{ matrix.batch.id }} (${{ matrix.batch.slugs }})
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: globe
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then FORCE_FLAG="--force"; fi
+          node scripts/build-ground-pmtiles.mjs \
+            --slugs "${{ matrix.batch.slugs }}" \
+            --quality 78 \
+            --effort 2 \
+            $FORCE_FLAG

@@ -23,7 +23,7 @@ sharp.concurrency(2);
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_BLD_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
-const GROUND_SCHEMA = "ground-white-masked-v2";
+const GROUND_SCHEMA = "ground-white-masked-v3";
 
 function parseArgs(argv) {
   const a = {
@@ -179,7 +179,7 @@ async function buildOneCity(s3, pmBld, slug, A) {
           for (let c = 0; c < bldPaths.length; c += CHUNK) {
             const d = bldPaths.slice(c, c + CHUNK).join("");
             comps.push({
-              input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><path d="${d}" fill="#ffffff" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round" fill-rule="evenodd"/></svg>`),
+              input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" shape-rendering="crispEdges"><path d="${d}" fill="#ffffff" fill-opacity="1" stroke="#ffffff" stroke-opacity="1" stroke-width="2.5" stroke-linejoin="miter" fill-rule="evenodd"/></svg>`),
             });
           }
           img = img.composite(comps);

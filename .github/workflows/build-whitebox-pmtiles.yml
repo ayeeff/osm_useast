@@ -111,7 +111,7 @@ jobs:
           node --input-type=module -e '
             import fs from "node:fs";
             import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
-            const SHARD_SIZE = 4000;
+            const SHARD_SIZE = 800;
             const all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8"));
             const filter = "${{ inputs.cities }}".split(",").map(s => s.trim()).filter(Boolean);
             const force = "${{ inputs.force }}" === "true";

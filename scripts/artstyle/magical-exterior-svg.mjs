@@ -4,6 +4,7 @@
 // sunlit cream/ochre/blush/sage plaster walls, pitched terracotta-orange & slate-blue tile roofs with
 // dormers & brick chimneys, oxidized verdigris-copper domes & clocktower spires, warm golden windows,
 // and storybook stone-and-copper floral archways on CBD roads.
+import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -122,11 +123,13 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
+  const use = spec.use || "residential";
   const theme = spec.theme || null;
   const rStyle = theme?.roofStyle || "";
-  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS, rnd);
+  const base = use === "sporting" ? pick([M.cream, M.parchment, M.stone], rnd)
+    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS, rnd);
   const rRoll = rnd();
-  const isCopper = rStyle === "dome" ? true : (hpx >= 22 && rRoll < 0.45) || rRoll < 0.22;
+  const isCopper = use === "commercial" ? (rRoll < 0.72) : rStyle === "dome" ? true : (hpx >= 22 && rRoll < 0.45) || rRoll < 0.22;
   const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : (isCopper ? pick(ROOF_COPPER, rnd) : rRoll < 0.65 ? pick(ROOF_TERRA, rnd) : pick(ROOF_SLATE, rnd));
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
@@ -161,7 +164,13 @@ export function makeExteriorSvg(seed, spec) {
       addPoly(corniceFill, mix(base, M.cream, 0.40), eQuad(0, el, 1 - cbFrac, 1));
       addPoly(baseFill, shade(base, 0.62), eQuad(0, el, 0, Math.max(1 / hpx, 0.025)));
 
-      if (el >= 4) {
+      if (use === "sporting") {
+        const nTiers = clamp(Math.round(hpx / 5.5), 1, 5);
+        for (let r = 0; r < nTiers; r++) {
+          const e0 = 0.14 + (r / nTiers) * 0.72, e1 = e0 + 0.08;
+          addPoly(winFill, M.slateDeep, eQuad(0.8, Math.max(1.2, el - 0.8), e0, e1));
+        }
+      } else if (el >= 4) {
         const wwPx = clamp(Math.round(fpx * 0.82), 2, 5);
         const gapPx = Math.max(1, Math.round(wwPx * 0.55));
         const step = wwPx + gapPx;
@@ -172,9 +181,13 @@ export function makeExteriorSvg(seed, spec) {
         for (let r = 0; r < nFloors; r++) {
           const eTop = 1 - cbFrac - r * rowSpan;
           const wh = rowSpan * 0.58, e1 = eTop - rowSpan * 0.20, e0 = e1 - wh;
+          if (use === "retail" && r === nFloors - 1) {
+            addPoly(corniceFill, pick([M.terra, M.copper, M.autumn], rnd), eQuad(0.5, Math.max(1, el - 0.5), e1, Math.min(1, e1 + rowSpan * 0.24)));
+          }
           for (let c = 0; c < nCols; c++) {
             const s = pad + c * step, g = rnd();
-            const fill = g < 0.24 ? M.goldLit : g < 0.36 ? M.amber : g < 0.56 ? M.copperDark : M.slateDeep;
+            const fill = (use === "retail" && r === nFloors - 1) ? M.goldLit
+              : g < 0.24 ? M.goldLit : g < 0.36 ? M.amber : g < 0.56 ? M.copperDark : M.slateDeep;
             addPoly(winFill, fill, eQuad(s, s + ww, e0, e1));
             if (fpx >= 4.2 && rnd() < 0.78) {
               const sh = clamp(1.0 / hpx, 0.008, 0.2);
@@ -192,7 +205,12 @@ export function makeExteriorSvg(seed, spec) {
   const minDim = Math.min(rw, rh);
   const apexH = clamp(minDim * (rStyle === "steep" ? 0.42 : 0.30), 3.5, rStyle === "steep" ? 15.0 : 11.5);
 
-  if (isCopper && minDim >= 11 && areaPx >= 180 && rnd() < (rStyle === "dome" ? 0.78 : 0.50)) {
+  if (use === "sporting") {
+    drawSportingGrandstandSvg(roofOut, roofRings, rcX, rcY, rw, rh, hpx, "magical", rnd);
+  } else if (use === "retail" && minDim >= 8 && areaPx >= 90) {
+    roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + M.parchment + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="0.9"/>');
+    drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, M.cream, M.copperLit, M.ink);
+  } else if (isCopper && minDim >= 11 && areaPx >= 180 && rnd() < (use === "commercial" || rStyle === "dome" ? 0.78 : 0.50)) {
     // Oxidized verdigris-copper rotunda dome (like studioghibli_ref_master.jpg!)
     roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + M.parchment + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="0.9"/>');
     const dr = clamp(minDim * 0.36, 4.5, 12.5);
@@ -205,8 +223,8 @@ export function makeExteriorSvg(seed, spec) {
     drawGhibliPitchedRoof(roofOut, roofRings[0], rcX, rcY, roofCol, { apexH, hasChimney: rnd() < 0.55, rnd });
   }
 
-  // Tall towers get a charming verdigris-copper clocktower lantern + spire
-  if (hMeters >= 65 && areaPx >= 110) {
+  // Tall towers get a charming verdigris-copper clocktower lantern + spire (never on open-air sporting grounds)
+  if (use !== "sporting" && hMeters >= 65 && areaPx >= 110) {
     const fac = 0.52;
     const lantern = rings[0].map(p => ({ x: cx + (p.x - cx) * fac + rdx, y: cy + (p.y - cy) * fac + rdy - apexH * 0.6 }));
     drawGhibliPitchedRoof(roofOut, lantern, rcX, rcY - apexH * 0.6, M.copper, { apexH: clamp(apexH * 1.1, 6, 14), hasChimney: false, rnd });

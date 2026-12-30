@@ -3,6 +3,7 @@
 // Cyberpunk nocturnal exterior skin calibrated to D:\github\imageschedule2\cyberpunk_ref*.jpg:
 // dark slate/indigo/gunmetal towers, glowing cyan/magenta/amber neon storefronts & window grids,
 // ribbed glass domes, tech roof decks, neon-tipped spires, and CBD neon cyber-gantry arches.
+import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -58,9 +59,10 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
+  const use = spec.use || "residential";
   const theme = spec.theme || null;
   const rStyle = theme?.roofStyle || "";
-  const cls = hpx >= 20 ? "tower" : rnd() < 0.65 ? "mid" : "metal";
+  const cls = use === "commercial" ? "tower" : use === "sporting" ? "metal" : hpx >= 20 ? "tower" : rnd() < 0.65 ? "mid" : "metal";
   const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
   const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS, rnd);
   const accent = (theme?.neon && rnd() < 0.85) ? theme.neon[0] : pick(NEON, rnd);
@@ -104,7 +106,13 @@ export function makeExteriorSvg(seed, spec) {
         addPoly(neonFill, accent, eQuad(0, Math.min(1.4, el * 0.12), 0.06, 0.94));
       }
 
-      if (el >= 4) {
+      if (use === "sporting") {
+        const nTiers = clamp(Math.round(hpx / 5.5), 1, 5);
+        for (let r = 0; r < nTiers; r++) {
+          const e0 = 0.14 + (r / nTiers) * 0.72, e1 = e0 + 0.08;
+          addPoly(neonFill, r === nTiers - 1 ? accent : C.deepTeal, eQuad(0.8, Math.max(1.2, el - 0.8), e0, e1));
+        }
+      } else if (el >= 4) {
         const wwPx = clamp(Math.round(fpx * 1.05), 2, 5);
         const gapPx = Math.max(1, Math.round(wwPx * 0.3));
         const step = wwPx + gapPx;
@@ -115,7 +123,7 @@ export function makeExteriorSvg(seed, spec) {
         for (let r = 0; r < nFloors; r++) {
           const eTop = 1 - cbFrac - r * rowSpan;
           const isGround = r === nFloors - 1;
-          if (isGround && el >= 7 && rnd() < 0.72) {
+          if (isGround && el >= 5 && rnd() < (use === "retail" ? 0.96 : use === "residential" ? 0.25 : 0.65)) {
             // Glowing neon storefront banner (signature cyberpunk_ref_master motif)
             const pe0 = eTop - rowSpan * 0.78, pe1 = eTop - rowSpan * 0.16;
             addPoly(winFill, C.dark1, eQuad(1, el - 1, pe0, pe1));
@@ -139,16 +147,20 @@ export function makeExteriorSvg(seed, spec) {
     }
   }
 
-  // ---- Cyberpunk tech roof: parapet deck + neon trim + optional ribbed glass dome or spire ----
+  // ---- Cyberpunk roof by building use: sporting = neon arena bowl, retail = neon skylight bays, commercial = cyber-dome/spire ----
   const rcX = cx + rdx, rcY = cy + rdy;
   const insetRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.85, y: rcY + (p.y - rcY) * 0.85 })));
   const roofD = ringsD(roofRings), innerD = ringsD(insetRings);
+  const minDim = Math.min(rw, rh);
+  if (use === "sporting") {
+    drawSportingGrandstandSvg(roofOut, roofRings, rcX, rcY, rw, rh, hpx, "cyberpunk", rnd);
+  } else {
   roofOut.push('<path d="' + roofD + '" fill="' + roofCol + '" fill-rule="evenodd"/>');
   roofOut.push('<path d="' + innerD + '" fill="' + shade(roofCol, 0.78) + '" fill-rule="evenodd" stroke="' + mix(roofCol, C.silver, 0.35) + '" stroke-width="0.7"/>');
 
-  const minDim = Math.min(rw, rh);
-  // Ribbed cyber-dome on medium/large civic roofs (matching cyberpunk_ref_master.jpg!)
-  if (minDim >= 13 && areaPx >= 240 && rnd() < (rStyle === "dome" ? 0.58 : 0.22)) {
+  if (use === "retail") {
+    drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, accent, C.deepTeal, C.ink);
+  } else if (minDim >= 13 && areaPx >= 240 && rnd() < (use === "commercial" || rStyle === "dome" ? 0.58 : 0.18)) {
     const dr = clamp(minDim * 0.30, 4.5, 11);
     roofOut.push('<circle cx="' + f1(rcX) + '" cy="' + f1(rcY) + '" r="' + f1(dr) + '" fill="' + C.steelBlue + '" stroke="' + C.ink + '" stroke-width="0.9"/>');
     roofOut.push('<ellipse cx="' + f1(rcX) + '" cy="' + f1(rcY) + '" rx="' + f1(dr * 0.55) + '" ry="' + f1(dr) + '" fill="none" stroke="' + C.pale + '" stroke-opacity="0.45" stroke-width="0.6"/>');
@@ -173,6 +185,7 @@ export function makeExteriorSvg(seed, spec) {
       roofOut.push('<path d="M' + f1(rcX) + "," + f1(rcY - 3) + "L" + f1(rcX - 2.0) + "," + f1(rcY - 17) + '" stroke="' + C.silver + '" stroke-width="1.3" stroke-linecap="round"/>');
       roofOut.push('<circle cx="' + f1(rcX - 2.0) + '" cy="' + f1(rcY - 17) + '" r="1.4" fill="' + accent + '"/>');
     }
+  }
   }
 
   const under = [

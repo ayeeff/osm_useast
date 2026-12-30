@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -242,16 +243,21 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
-  // material class (muted NYC mix; glass towers only when tall enough to read as curtain wall)
+  // material class + building use archetype ("sporting" | "retail" | "commercial" | "residential")
+  const use = spec.use || "residential";
   const r0 = rnd();
   let cls;
-  if (hpx >= 22 && r0 < 0.32) cls = "dark";
+  if (use === "sporting") cls = "stone";
+  else if (use === "commercial") cls = (hpx >= 16 && r0 < 0.52) ? "dark" : r0 < 0.78 ? "grey" : "stone";
+  else if (use === "retail") cls = r0 < 0.45 ? "brick" : "stone";
+  else if (hpx >= 22 && r0 < 0.32) cls = "dark";
   else if (r0 < 0.60) cls = "brick";
   else if (r0 < 0.82) cls = "stone";
   else cls = "grey";
   const theme = spec.theme || null;
   const masonry = cls !== "dark";
-  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const base = use === "sporting" ? pick([B.limestone2, B.light, B.cream2], rnd)
+    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
   const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(ROOF_SETS[cls], rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
@@ -293,7 +299,14 @@ export function makeExteriorSvg(seed, spec) {
       // base contact strip
       addPoly(baseFill, shade(base, 0.52), eQuad(0, el, 0, Math.max(1 / hpx, 0.02)));
 
-      if (el >= 4) {
+      if (use === "sporting") {
+        // Stadium exterior concourse bands + vertical structural piers (no apartment windows)
+        const nTiers = clamp(Math.round(hpx / 5.5), 1, 5);
+        for (let r = 0; r < nTiers; r++) {
+          const e0 = 0.14 + (r / nTiers) * 0.72, e1 = e0 + 0.08;
+          addPoly(winFill, B.slate, eQuad(0.8, Math.max(1.2, el - 0.8), e0, e1));
+        }
+      } else if (el >= 4) {
         const wwPx = clamp(Math.round(fpx * (masonry ? 0.85 : 1.15)), 2, 6);
         const gapPx = masonry ? Math.max(1, Math.round(wwPx * 0.5)) : Math.max(1, Math.round(wwPx * 0.22));
         const step = wwPx + gapPx;
@@ -304,8 +317,9 @@ export function makeExteriorSvg(seed, spec) {
         for (let r = 0; r < nFloors; r++) {
           const eTop = 1 - cbFrac - r * rowSpan;
           const isGroundRow = r === nFloors - 1;
-          if (isGroundRow && masonry && nFloors >= 2 && fpx >= 4.5) {
-            // storefront strip on the lowest floor
+          const hasShop = isGroundRow && (use === "retail" || (use !== "residential" && masonry && nFloors >= 2 && fpx >= 4.5));
+          if (hasShop && fpx >= 3.2) {
+            // storefront strip on the lowest floor (prominent awnings & fascia for retail)
             const pw = Math.max(ww, Math.round(fpx * 1.4));
             const pstep = pw + 1, pcols0 = Math.floor((el - 1) / pstep);
             const pcols = Math.max(1, pcols0);
@@ -316,8 +330,8 @@ export function makeExteriorSvg(seed, spec) {
               const g = rnd();
               const fill = g < 0.25 ? mix(B.black, B.slate, 0.4) : GLASS_DARK[Math.floor(rnd() * GLASS_DARK.length)];
               addPoly(winFill, fill, eQuad(s, s + pw, pe0, pe1));
-              if (rnd() < 0.38) {
-                const ah = clamp(1.2 / hpx, 0.02, 0.12) * rowSpan * 1.4;
+              if (rnd() < (use === "retail" ? 0.90 : 0.35)) {
+                const ah = clamp(1.4 / hpx, 0.03, 0.16) * rowSpan * 1.5;
                 addPoly(corniceFill, pick(AWNING, rnd), eQuad(s, s + pw, pe1, pe1 + ah));
               }
             }
@@ -356,12 +370,16 @@ export function makeExteriorSvg(seed, spec) {
   const insetRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.87, y: rcY + (p.y - rcY) * 0.87 })));
   const minDim = Math.min(rw, rh);
   const rStyle = theme?.roofStyle || "";
-  const useMansard = rStyle === "mansard" && hMeters < 55 && minDim >= 7 && areaPx >= 48;
-  const usePitched = !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 45 : 35) && minDim >= 5 && areaPx >= 28 && areaPx <= 2600;
-  const green = !usePitched && !useMansard && masonry && rw >= 10 && rh >= 10 && rnd() < 0.10;
+  const isRes = use === "residential";
+  const useMansard = isRes && rStyle === "mansard" && hMeters < 55 && minDim >= 7 && areaPx >= 48;
+  const usePitched = isRes && !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 45 : 35) && minDim >= 5 && areaPx >= 28 && areaPx <= 2600;
+  const green = use !== "sporting" && !usePitched && !useMansard && masonry && rw >= 10 && rh >= 10 && rnd() < 0.10;
   const roofD = ringsD(roofRings), innerD = ringsD(insetRings);
 
-  if (useMansard) {
+  if (use === "sporting") {
+    // Open-air stadium grandstand / sporting ground bowl — NO solid house roof!
+    drawSportingGrandstandSvg(roofOut, roofRings, rcX, rcY, rw, rh, hpx, "isometric", rnd);
+  } else if (useMansard) {
     const manCol = theme?.roofs ? pick(theme.roofs, rnd) : roofCol;
     const capRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.68, y: rcY + (p.y - rcY) * 0.68 - 2.0 })));
     roofOut.push('<path d="' + roofD + '" fill="' + shade(manCol, 0.78) + '" fill-rule="evenodd" stroke="' + B.ink + '" stroke-opacity="0.55" stroke-width="0.9" stroke-linejoin="round"/>');
@@ -400,8 +418,10 @@ export function makeExteriorSvg(seed, spec) {
       }
     }
   }
-  // flat roof furniture (vents / hatch / AC pad), kept inside the roof field so the silhouette is unchanged
-  if (minDim >= 9 && rw * rh >= 120) {
+  // flat roof furniture: retail gets parallel skylight bays; commercial gets HVAC/mechanical units
+  if (use === "retail") {
+    drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, B.light, mix(B.waterBlue, B.light, 0.35), B.ink);
+  } else if (minDim >= 9 && rw * rh >= 120) {
     const nUnits = areaPx > 700 ? 3 : areaPx > 280 ? 2 : 1;
     for (let u = 0; u < nUnits; u++) {
       for (let t = 0; t < 6; t++) {

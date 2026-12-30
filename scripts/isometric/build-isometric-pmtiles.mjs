@@ -20,6 +20,7 @@ import { Upload } from "@aws-sdk/lib-storage";
 import { makeExteriorSvg } from "./iso-exterior-svg.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
+import { classifyBuildingUse } from "../lib/building_use.mjs";
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
@@ -406,6 +407,7 @@ async function runWorker(A) {
     const ringSig = (rings) => rings.map(r => r.map(p => `${Math.round(p.x * 1000)},${Math.round(p.y * 1000)}`).join(";")).join("|");
     const feats = [];
     const buildingHeightById = new Map();
+    const buildingUseById = new Map();
     const buildFeat = (bid, g) => {
       const uniq = [], seen = new Set();
       for (const rings of g.list) { const sg = ringSig(rings); if (seen.has(sg)) continue; seen.add(sg); uniq.push(rings); }
@@ -490,13 +492,15 @@ async function runWorker(A) {
       const x0 = Math.max(0, Math.floor(ix0 - 5)), y0 = Math.max(0, Math.floor(iy0 - 4));
       const x1 = Math.min(1024, Math.ceil(ix1 + 5)), y1 = Math.min(1024, Math.ceil(iy1 + 3));
       if (x1 - x0 < 2 || y1 - y0 < 2) return null;
-      return { rings, cx, cy, hgt, hpx, rdx, rdy, seed, box: [x0, y0, x1, y1], parentId: p.building_id || null };
+      const use = classifyBuildingUse(p, hgt, areaM2);
+      return { rings, cx, cy, hgt, hpx, rdx, rdy, seed, use, box: [x0, y0, x1, y1], parentId: p.building_id || null };
     };
-    for (const [bid, g] of bldPieces) { const rec = buildFeat(bid, g); if (rec) { buildingHeightById.set(bid, rec.hgt); feats.push(rec); } }
+    for (const [bid, g] of bldPieces) { const rec = buildFeat(bid, g); if (rec) { buildingHeightById.set(bid, rec.hgt); buildingUseById.set(bid, rec.use); feats.push(rec); } }
     for (const [pid, g] of partPieces) {
       const rec = buildFeat(pid, g);
       if (!rec) continue;
       const parentH = rec.parentId ? buildingHeightById.get(rec.parentId) : undefined;
+      if (rec.parentId && buildingUseById.get(rec.parentId) === "sporting") rec.use = "sporting";
       if (parentH === undefined || rec.hgt > parentH + 2) feats.push(rec);
     }
     feats.sort((a, b) => a.hgt - b.hgt);
@@ -509,7 +513,7 @@ async function runWorker(A) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
         const theme = neighIdx ? getNeighborhoodTheme("isometric", neighIdx.lookup(lon, lat)) : null;
         svgParts.push(stripSvg(makeExteriorSvg((f.seed ^ Math.imul(A.seed, 2654435761)) >>> 0, {
-          w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme,
+          w: 1024, h: 1024, ox: 0, oy: 0, rings: f.rings, rdx: f.rdx, rdy: f.rdy, hpx: f.hpx, hMeters: f.hgt, theme, use: f.use,
         })));
       }
       svgParts.push("</svg>");

@@ -6,6 +6,7 @@
 // - Compact/tower roofs get pyramidal pagoda roofs (攒尖顶) + multi-tier pagoda crowns on tall towers;
 //   elongated halls get hip-and-gable pagoda roofs (歇山顶) with elevated ridge beams.
 // - Walls use the 58-color Sinosphere palette from D:\github\imageschedule2\sinosphere_ref*.jpg.
+import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -246,16 +247,21 @@ export function makeSinosphereExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
-  // Material class
+  // Material class + building use archetype
+  const use = spec.use || "residential";
   const r0 = rnd();
   let cls;
-  if (hpx >= 22) cls = r0 < 0.45 ? "gold" : r0 < 0.72 ? "ivory" : r0 < 0.88 ? "pavilion" : "terra";
+  if (use === "sporting") cls = "ivory";
+  else if (use === "commercial") cls = r0 < 0.58 ? "gold" : "ivory";
+  else if (use === "retail") cls = r0 < 0.65 ? "pavilion" : "terra";
+  else if (hpx >= 22) cls = r0 < 0.45 ? "gold" : r0 < 0.72 ? "ivory" : r0 < 0.88 ? "pavilion" : "terra";
   else cls = r0 < 0.34 ? "pavilion" : r0 < 0.62 ? "terra" : r0 < 0.84 ? "ivory" : "gold";
 
   const theme = spec.theme || null;
-  const isCurtain = cls === "gold" && hpx >= 20;
+  const isCurtain = (use === "commercial" && hpx >= 14) || (cls === "gold" && hpx >= 20);
   const isPavilion = cls === "pavilion" || theme?.roofStyle === "imperial";
-  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
+  const base = use === "sporting" ? pick([S.cream, S.ivory, S.sandLight], rnd)
+    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(WALL_SETS[cls], rnd);
   const roofCol = (theme?.roofs && rnd() < 0.85) ? pick(theme.roofs, rnd) : pick(PAGODA_ROOFS[cls], rnd);
 
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), sillFill = new Map(), baseFill = new Map();
@@ -293,7 +299,13 @@ export function makeSinosphereExteriorSvg(seed, spec) {
       addPoly(corniceFill, corCol, eQuad(0, el, 1 - cbFrac, 1));
       addPoly(baseFill, shade(base, 0.54), eQuad(0, el, 0, Math.max(1 / hpx, 0.02)));
 
-      if (el >= 4) {
+      if (use === "sporting") {
+        const nTiers = clamp(Math.round(hpx / 5.5), 1, 5);
+        for (let r = 0; r < nTiers; r++) {
+          const e0 = 0.14 + (r / nTiers) * 0.72, e1 = e0 + 0.08;
+          addPoly(winFill, S.deepTeal, eQuad(0.8, Math.max(1.2, el - 0.8), e0, e1));
+        }
+      } else if (el >= 4) {
         const wwPx = clamp(Math.round(fpx * (isCurtain ? 1.15 : 0.85)), 2, 6);
         const gapPx = isCurtain ? Math.max(1, Math.round(wwPx * 0.22)) : Math.max(1, Math.round(wwPx * 0.48));
         const step = wwPx + gapPx;
@@ -305,7 +317,7 @@ export function makeSinosphereExteriorSvg(seed, spec) {
         for (let r = 0; r < nFloors; r++) {
           const eTop = 1 - cbFrac - r * rowSpan;
           const isGroundRow = r === nFloors - 1;
-          if (isGroundRow && !isCurtain && nFloors >= 2 && fpx >= 4.4) {
+          if (isGroundRow && (use === "retail" || (!isCurtain && nFloors >= 2 && fpx >= 4.4))) {
             const pw = Math.max(ww, Math.round(fpx * 1.4));
             const pstep = pw + 1, pcols = Math.max(1, Math.floor((el - 1) / pstep));
             const ppad = Math.max(0.5, (el - (pcols * pstep - 1)) / 2);
@@ -313,8 +325,8 @@ export function makeSinosphereExteriorSvg(seed, spec) {
             for (let c = 0; c < pcols; c++) {
               const s = ppad + c * pstep;
               addPoly(winFill, rnd() < 0.35 ? S.umber : pick(GLASS_DARK, rnd), eQuad(s, s + pw, pe0, pe1));
-              if (rnd() < 0.44) {
-                const ah = clamp(1.2 / hpx, 0.02, 0.12) * rowSpan * 1.4;
+              if (rnd() < (use === "retail" ? 0.92 : 0.44)) {
+                const ah = clamp(1.3 / hpx, 0.03, 0.15) * rowSpan * 1.4;
                 addPoly(corniceFill, pick(AWNING, rnd), eQuad(s, s + pw, pe1, pe1 + ah));
               }
             }
@@ -347,9 +359,15 @@ export function makeSinosphereExteriorSvg(seed, spec) {
   const baseApex = clamp(minDim * 0.28, 3.0, 11.5);
   const hornLift = clamp(minDim * 0.14, 1.2, 4.2);
 
-  // Tall buildings / large halls get a 2-tier or 3-tier stacked Chinese pagoda roof crown!
-  const multiTier = (hMeters >= 35 && minDim >= 9) || (areaPx >= 420 && minDim >= 14);
-  if (multiTier) {
+  // Tall buildings / commercial halls get a 2-tier or 3-tier stacked Chinese pagoda roof crown;
+  // sporting grandstands render as open-air stadium bowls (NO pagoda roof!); retail gets market skylight roofs.
+  const multiTier = use !== "sporting" && use !== "retail" && ((hMeters >= (use === "commercial" ? 24 : 35) && minDim >= 9) || (areaPx >= 420 && minDim >= 14));
+  if (use === "sporting") {
+    drawSportingGrandstandSvg(roofOut, roofRings, rcX, rcY, rw, rh, hpx, "sinosphere", rnd);
+  } else if (use === "retail" && minDim >= 8 && areaPx >= 100) {
+    roofOut.push('<path d="' + ringsD(roofRings) + '" fill="' + roofCol + '" fill-rule="evenodd" stroke="' + S.lacquer + '" stroke-width="1.1"/>');
+    drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, S.cream, S.jadeWater, S.ink);
+  } else if (multiTier) {
     // Tier 1: main sweeping pagoda eave skirt
     drawPagodaTier(roofOut, roofRings[0], rcX, rcY, roofCol, {
       eaveScale: 1.12, hornLift, apexH: baseApex * 0.85, hasFinial: false, isTieredBase: true,

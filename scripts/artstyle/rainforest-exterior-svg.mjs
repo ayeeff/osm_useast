@@ -4,6 +4,7 @@
 // honey-cedar & teak mass-timber gridded facades, sky-blue glass, hanging emerald vines, lush living
 // green rooftop gardens with tropical trees, deep-blue photovoltaic solar panel arrays, and elevated
 // honey-timber truss skybridges spanning CBD streets.
+import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -67,8 +68,10 @@ export function makeExteriorSvg(seed, spec) {
   for (const r of roofRings) for (const p of r) { if (p.x < rx0) rx0 = p.x; if (p.x > rx1) rx1 = p.x; if (p.y < ry0) ry0 = p.y; if (p.y > ry1) ry1 = p.y; }
   const rw = Math.max(0, rx1 - rx0), rh = Math.max(0, ry1 - ry0), areaPx = rw * rh;
 
+  const use = spec.use || "residential";
   const theme = spec.theme || null;
-  const base = (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(TIMBER_WALLS, rnd);
+  const base = use === "sporting" ? pick([R.sand, R.honey, R.cedar], rnd)
+    : (theme?.walls && rnd() < 0.85) ? pick(theme.walls, rnd) : pick(TIMBER_WALLS, rnd);
   const roofPalette = theme?.roofs || LEAF_SET;
   const rStyle = theme?.roofStyle || "";
   const wallFill = new Map(), corniceFill = new Map(), winFill = new Map(), vineFill = new Map(), baseFill = new Map();
@@ -103,9 +106,15 @@ export function makeExteriorSvg(seed, spec) {
       addPoly(corniceFill, mix(base, R.honey, 0.35), eQuad(0, el, 1 - cbFrac, 1));
       addPoly(baseFill, R.timberDark, eQuad(0, el, 0, Math.max(1 / hpx, 0.025)));
 
-      if (el >= 4) {
-        const wwPx = clamp(Math.round(fpx * 1.05), 2, 5);
-        const gapPx = Math.max(1, Math.round(wwPx * 0.35));
+      if (use === "sporting") {
+        const nTiers = clamp(Math.round(hpx / 5.5), 1, 5);
+        for (let r = 0; r < nTiers; r++) {
+          const e0 = 0.14 + (r / nTiers) * 0.72, e1 = e0 + 0.08;
+          addPoly(winFill, R.timberDark, eQuad(0.8, Math.max(1.2, el - 0.8), e0, e1));
+        }
+      } else if (el >= 4) {
+        const wwPx = clamp(Math.round(fpx * (use === "commercial" ? 1.2 : 1.05)), 2, 5);
+        const gapPx = Math.max(1, Math.round(wwPx * (use === "commercial" ? 0.25 : 0.35)));
         const step = wwPx + gapPx;
         const nCols = Math.max(1, Math.floor((el - gapPx) / step));
         const ww = Math.min(wwPx, Math.max(1.5, el - 1.5));
@@ -114,11 +123,14 @@ export function makeExteriorSvg(seed, spec) {
         for (let r = 0; r < nFloors; r++) {
           const eTop = 1 - cbFrac - r * rowSpan;
           const wh = rowSpan * 0.64, e1 = eTop - rowSpan * 0.18, e0 = e1 - wh;
+          if (use === "retail" && r === nFloors - 1) {
+            addPoly(corniceFill, pick([R.leafGreen, R.oak, R.leafMid], rnd), eQuad(0.5, Math.max(1, el - 0.5), e1, Math.min(1, e1 + rowSpan * 0.24)));
+          }
           for (let c = 0; c < nCols; c++) {
             const s = pad + c * step;
             addPoly(winFill, pick(GLASS_SKY, rnd), eQuad(s, s + ww, e0, e1));
             // Planted green balcony box / hanging vine accent
-            if (rnd() < 0.42) {
+            if (rnd() < (use === "residential" ? 0.52 : 0.32)) {
               const vh = rowSpan * (rnd() < 0.3 ? 0.45 : 0.22);
               addPoly(vineFill, pick(LEAF_SET, rnd), eQuad(s - 0.3, s + ww + 0.3, Math.max(0.01, e0 - vh * 0.5), e0 + vh * 0.5));
             }
@@ -129,26 +141,31 @@ export function makeExteriorSvg(seed, spec) {
     }
   }
 
-  // ---- Solarpunk Living Green Roof + Photovoltaic Solar Panel Array ----
+  // ---- Roof by building use: sporting = open-air stadium, retail = conservatory skylights, commercial = solar deck, residential = green garden ----
   const rcX = cx + rdx, rcY = cy + rdy;
   const insetRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.82, y: rcY + (p.y - rcY) * 0.82 })));
   const roofD = ringsD(roofRings), innerD = ringsD(insetRings);
+  const minDim = Math.min(rw, rh);
+  if (use === "sporting") {
+    drawSportingGrandstandSvg(roofOut, roofRings, rcX, rcY, rw, rh, hpx, "rainforest", rnd);
+  } else {
   // Warm honey-timber parapet outer frame
   roofOut.push('<path d="' + roofD + '" fill="' + mix(base, R.honey, 0.3) + '" fill-rule="evenodd" stroke="' + R.ink + '" stroke-width="0.95"/>');
   // Lush living green garden bed inside
   const bedCol = pick(roofPalette, rnd);
   roofOut.push('<path d="' + innerD + '" fill="' + bedCol + '" fill-rule="evenodd" stroke="' + R.leafDeep + '" stroke-width="0.8"/>');
-  if (rStyle === "terrace" && Math.min(rw, rh) >= 8) {
+  if (use === "retail") {
+    drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, R.glassPale, R.glassSky, R.ink);
+  } else if (rStyle === "terrace" && minDim >= 8) {
     const midR = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.56, y: rcY + (p.y - rcY) * 0.56 - 1.5 })));
     roofOut.push('<path d="' + ringsD(midR) + '" fill="' + mix(bedCol, R.leafLime, 0.28) + '" fill-rule="evenodd" stroke="' + R.honey + '" stroke-width="0.7"/>');
-  } else if (rStyle === "pitched" && Math.min(rw, rh) >= 6) {
+  } else if ((use === "residential" || rStyle === "pitched") && minDim >= 6) {
     const horiz = rw >= rh;
     const hl = (horiz ? rw : rh) * 0.34;
     roofOut.push('<path d="M' + f1(rcX - (horiz ? hl : 0)) + "," + f1(rcY - (horiz ? 0 : hl)) + "L" + f1(rcX + (horiz ? hl : 0)) + "," + f1(rcY + (horiz ? 0 : hl)) + '" stroke="' + R.honey + '" stroke-width="1.3" stroke-linecap="round"/>');
   }
 
-  const minDim = Math.min(rw, rh);
-  const solarProb = rStyle === "solar" ? 0.85 : rStyle === "canopy" ? 0.15 : 0.45;
+  const solarProb = use === "commercial" ? 0.88 : use === "retail" ? 0.0 : rStyle === "solar" ? 0.85 : rStyle === "canopy" ? 0.15 : 0.40;
   const hasSolar = minDim >= 8 && areaPx >= 110 && rnd() < solarProb;
   if (hasSolar) {
     // Deep-blue solar panel array with crisp pale grid lines (like rainforest_ref.jpg!)
@@ -159,7 +176,7 @@ export function makeExteriorSvg(seed, spec) {
   }
 
   // Clustered rounded tropical rooftop trees & foliage
-  const nTrees = clamp(Math.floor(areaPx / 120) + 1, 1, 7);
+  const nTrees = use === "retail" ? 1 : clamp(Math.floor(areaPx / 120) + 1, 1, 7);
   for (let k = 0; k < nTrees; k++) {
     for (let t = 0; t < 5; t++) {
       const tx = rx0 + rw * 0.16 + rnd() * rw * 0.68;
@@ -179,6 +196,7 @@ export function makeExteriorSvg(seed, spec) {
     const pent = rings.map(r => r.map(p => ({ x: cx + (p.x - cx) * fac + rdx, y: cy + (p.y - cy) * fac + rdy - 3.5 })));
     roofOut.push('<path d="' + ringsD(pent) + '" fill="' + R.honey + '" fill-rule="evenodd" stroke="' + R.ink + '" stroke-width="0.8"/>');
     roofOut.push('<circle cx="' + f1(rcX) + '" cy="' + f1(rcY - 4) + '" r="' + f1(clamp(minDim * 0.18, 2.5, 6.5)) + '" fill="' + R.leafGreen + '" stroke="' + R.ink + '" stroke-width="0.6"/>');
+  }
   }
 
   const under = [

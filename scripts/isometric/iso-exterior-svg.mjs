@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { drawSportingGrandstandSvg, drawRetailSkylightsSvg } from "../lib/building_use.mjs";
+import { drawVoxelSolarArraySvg, drawVoxelRooftopGardenSvg, drawVoxelTreeSvg } from "./iso-voxel-decor.mjs";
 
 export function mulberry32(a) {
   return function () {
@@ -41,7 +42,7 @@ function hexToRgb(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 2
 function rgbToHex(r, g, b) { return "#" + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join(""); }
 function shade(hex, f) { const [r, g, b] = hexToRgb(hex); return rgbToHex(r * f, g * f, b * f); }
 function mix(a, b, t) { const A = hexToRgb(a), C = hexToRgb(b); return rgbToHex(A[0] + (C[0] - A[0]) * t, A[1] + (C[1] - A[1]) * t, A[2] + (C[2] - A[2]) * t); }
-const f1 = (n) => String(Math.round(n * 10) / 10);
+const f1 = (n) => String(Math.round(n));
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const pick = (arr, rnd) => arr[Math.floor(rnd() * arr.length)];
 
@@ -372,8 +373,9 @@ export function makeExteriorSvg(seed, spec) {
   const rStyle = theme?.roofStyle || "";
   const isRes = use === "residential";
   const useMansard = isRes && rStyle === "mansard" && hMeters < 55 && minDim >= 7 && areaPx >= 48;
-  const usePitched = isRes && !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 45 : 35) && minDim >= 5 && areaPx >= 28 && areaPx <= 2600;
-  const green = use !== "sporting" && !usePitched && !useMansard && masonry && rw >= 10 && rh >= 10 && rnd() < 0.10;
+  // Boxy pixelated isometric: keep ~45% of residential roofs flat-top with solar panels / voxel rooftop gardens!
+  const usePitched = isRes && !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 38 : 28) && minDim >= 5 && areaPx >= 28 && areaPx <= 1400 && rnd() < 0.55;
+  const green = use !== "sporting" && !usePitched && !useMansard && rw >= 9 && rh >= 9 && rnd() < (isRes ? 0.42 : 0.20);
   const roofD = ringsD(roofRings), innerD = ringsD(insetRings);
 
   if (use === "sporting") {
@@ -394,44 +396,38 @@ export function makeExteriorSvg(seed, spec) {
   if (green) {
     innerCol = B.green1;
     roofOut.push('<path d="' + innerD + '" fill="' + innerCol + '" fill-rule="evenodd" stroke="' + B.green2 + '" stroke-width="0.9"/>');
-    const tufts = 2 + Math.floor(rnd() * 4);
-    for (let k = 0; k < tufts; k++) {
-      for (let t = 0; t < 5; t++) {
-        const x = rx0 + 0.16 * rw + rnd() * rw * 0.68, y = ry0 + 0.16 * rh + rnd() * rh * 0.68;
-        if (!pointInRings(roofRings, x, y)) continue;
-        roofOut.push('<rect x="' + f1(Math.round(x)) + '" y="' + f1(Math.round(y)) + '" width="' + f1(Math.max(1.5, rw * 0.12)) + '" height="' + f1(Math.max(1, rh * 0.08)) + '" fill="' + B.green2 + '"/>');
-        break;
-      }
-    }
+    drawVoxelRooftopGardenSvg(roofOut, rcX, rcY, rw, rh, rnd, B.ink);
   } else {
-    innerCol = mix(roofCol, B.light, 0.14);
-    roofOut.push('<path d="' + innerD + '" fill="' + innerCol + '" fill-rule="evenodd" stroke="' + shade(roofCol, 0.62) + '" stroke-width="0.9" stroke-opacity="0.85"/>');
-    // gravel speckle inside the roof field
-    const specks = 2 + Math.floor(rnd() * 5);
+    innerCol = mix(roofCol, B.light, 0.16);
+    roofOut.push('<path d="' + innerD + '" fill="' + innerCol + '" fill-rule="evenodd" stroke="' + shade(roofCol, 0.58) + '" stroke-width="1.0" stroke-opacity="0.9"/>');
+    // Pixel-block roof texture tiles
+    const specks = 2 + Math.floor(rnd() * 4);
     for (let k = 0; k < specks; k++) {
-      for (let t = 0; t < 5; t++) {
-        const x = rx0 + 0.14 * rw + rnd() * rw * 0.7, y = ry0 + 0.14 * rh + rnd() * rh * 0.7;
+      for (let t = 0; t < 4; t++) {
+        const x = rx0 + 0.16 * rw + rnd() * rw * 0.66, y = ry0 + 0.16 * rh + rnd() * rh * 0.66;
         if (!pointInRings(roofRings, x, y)) continue;
-        const sz = clamp(Math.round(Math.min(rw, rh) * 0.09), 1, 3);
-        roofOut.push('<rect x="' + f1(Math.round(x)) + '" y="' + f1(Math.round(y)) + '" width="' + f1(sz) + '" height="' + f1(Math.max(1, Math.round(sz * 0.7))) + '" fill="' + shade(roofCol, rnd() < 0.5 ? 0.74 : 1.16) + '"/>');
+        const sz = clamp(Math.round(Math.min(rw, rh) * 0.10), 2, 4);
+        roofOut.push('<rect x="' + f1(x) + '" y="' + f1(y) + '" width="' + sz + '" height="' + sz + '" fill="' + shade(roofCol, rnd() < 0.5 ? 0.76 : 1.18) + '"/>');
         break;
       }
     }
   }
-  // flat roof furniture: retail gets parallel skylight bays; commercial gets HVAC/mechanical units
+  // Boxy rooftop furniture: retail = skylight bays; commercial & flat residential = solar panels + boxy HVAC/planters
   if (use === "retail") {
     drawRetailSkylightsSvg(roofOut, rcX, rcY, rw, rh, B.light, mix(B.waterBlue, B.light, 0.35), B.ink);
-  } else if (minDim >= 9 && rw * rh >= 120) {
+  } else if (!green && minDim >= 8 && areaPx >= 75 && rnd() < (use === "commercial" ? 0.68 : 0.55)) {
+    drawVoxelSolarArraySvg(roofOut, rcX, rcY, rw, rh, rnd, B.ink);
+  } else if (!green && minDim >= 9 && rw * rh >= 120) {
     const nUnits = areaPx > 700 ? 3 : areaPx > 280 ? 2 : 1;
     for (let u = 0; u < nUnits; u++) {
       for (let t = 0; t < 6; t++) {
         const ux = rx0 + rw * 0.22 + rnd() * rw * 0.56;
         const uy = ry0 + rh * 0.22 + rnd() * rh * 0.56;
         if (!pointInRings(insetRings, ux, uy)) continue;
-        const uw = clamp(minDim * (0.14 + rnd() * 0.14), 2, 9);
-        const uh = clamp(uw * (0.55 + rnd() * 0.3), 1.5, 8);
-        roofOut.push('<rect x="' + f1(Math.round((ux - uw / 2 + 0.9) * 10) / 10) + '" y="' + f1(Math.round((uy - uh / 2 + 0.9) * 10) / 10) + '" width="' + f1(uw) + '" height="' + f1(uh) + '" fill="' + B.ink + '" fill-opacity="0.22"/>');
-        roofOut.push('<rect x="' + f1(Math.round((ux - uw / 2) * 10) / 10) + '" y="' + f1(Math.round((uy - uh / 2) * 10) / 10) + '" width="' + f1(uw) + '" height="' + f1(uh) + '" fill="' + (rnd() < 0.45 ? mix(roofCol, B.light, 0.32) : shade(roofCol, 0.80)) + '" stroke="' + B.ink + '" stroke-opacity="0.35" stroke-width="0.5"/>');
+        const uw = clamp(Math.round(minDim * (0.16 + rnd() * 0.14)), 3, 9);
+        const uh = clamp(Math.round(uw * 0.75), 2, 7);
+        roofOut.push('<rect x="' + f1(ux - uw / 2 + 1) + '" y="' + f1(uy - uh / 2 + 1) + '" width="' + uw + '" height="' + uh + '" fill="' + B.ink + '" fill-opacity="0.32"/>');
+        roofOut.push('<rect x="' + f1(ux - uw / 2) + '" y="' + f1(uy - uh / 2) + '" width="' + uw + '" height="' + uh + '" fill="' + (rnd() < 0.45 ? mix(roofCol, B.light, 0.32) : shade(roofCol, 0.80)) + '" stroke="' + B.ink + '" stroke-opacity="0.55" stroke-width="0.6"/>');
         break;
       }
     }
@@ -464,7 +460,7 @@ export function makeExteriorSvg(seed, spec) {
   under.push('<path d="' + roofD + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.4" stroke-linejoin="round"/>');
 
   const svg =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">' +
+    '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '" shape-rendering="crispEdges">' +
     under.join("") +
     mapPaths(wallFill) +
     mapPaths(winFill) +

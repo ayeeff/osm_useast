@@ -18,6 +18,7 @@ import polygonClipping from "polygon-clipping";
 import { S3Client, GetObjectCommand, HeadObjectCommand, CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { Upload } from "@aws-sdk/lib-storage";
 import { makeExteriorSvg } from "./iso-exterior-svg.mjs";
+import { makeParklandVoxelTreesSvg } from "./iso-voxel-decor.mjs";
 import { STYLE_VERSIONS, extractWhiteboxStamp } from "../lib/style_versions.mjs";
 import { loadNeighborhoodIndex, pixelToLonLat, getNeighborhoodTheme } from "../lib/neighborhood_themes.mjs";
 import { classifyBuildingUse } from "../lib/building_use.mjs";
@@ -508,7 +509,7 @@ async function runWorker(A) {
     if (feats.length === 0) {
       for (const t of srcTiles) appendTile(t.x, t.y, t.buf);
     } else {
-      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">'];
+      const svgParts = ['<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" shape-rendering="crispEdges">'];
       for (const f of feats) {
         const [lon, lat] = pixelToLonLat(x14, y14, f.cx, f.cy);
         const theme = neighIdx ? getNeighborhoodTheme("isometric", neighIdx.lookup(lon, lat)) : null;
@@ -517,8 +518,18 @@ async function runWorker(A) {
         })));
       }
       svgParts.push("</svg>");
+      const bldSvgBuf = Buffer.from(svgParts.join(""));
+      // Rasterize buildings to build paintedMask so parkland voxel trees only grow on open green ground
+      const { data: bldRgba } = await sharp(bldSvgBuf).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+      const paintedMask = new Uint8Array(1024 * 1024);
+      for (let i = 0; i < 1024 * 1024; i++) if (bldRgba[i * 4 + 3] > 24) paintedMask[i] = 1;
+      const cellSeed = (Math.imul(x14, 73856093) ^ Math.imul(y14, 19349663) ^ A.seed) >>> 0;
+      const parkTreeSvg = makeParklandVoxelTreesSvg(base, paintedMask, 1024, 1024, cellSeed);
+      const layers = [];
+      if (parkTreeSvg) layers.push({ input: Buffer.from(parkTreeSvg) });
+      layers.push({ input: bldSvgBuf });
       const compBase = await sharp(base, { raw: { width: 1024, height: 1024, channels: 3 } })
-        .composite([{ input: Buffer.from(svgParts.join("")) }])
+        .composite(layers)
         .removeAlpha()
         .raw()
         .toBuffer();

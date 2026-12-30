@@ -131,6 +131,18 @@ export function computeCellQa({
 }) {
   const T = { ...DEFAULT_QA_THRESHOLDS, ...thresholds };
   const src = rasterizeFootprints(feats, grid, size);
+  if (waterMask) {
+    // Buildings intentionally clipped against the pre-grade water mask must not count
+    // as dropped/unrendered source coverage in the structural gates.
+    const scale = size / grid;
+    for (let gy = 0; gy < grid; gy++) for (let gx = 0; gx < grid; gx++) {
+      const i = gy * grid + gx;
+      if (!src[i]) continue;
+      const px = Math.min(size - 1, Math.floor((gx + 0.5) * scale));
+      const py = Math.min(size - 1, Math.floor((gy + 0.5) * scale));
+      if (waterMask[py * size + px]) src[i] = 0;
+    }
+  }
   const ren = downsampleMask(paintedMask, size, grid);
   let srcBuilt = 0, renBuilt = 0, overlap = 0;
   for (let i = 0; i < src.length; i++) {
@@ -165,7 +177,7 @@ export function computeCellQa({
     flatQuadrantRate: +flat.rate.toFixed(3),
   };
   const issues = [], fatal = [];
-  if (feats.length > 0 && renBuilt === 0) fatal.push("S4-dropped:no-rendered-built");
+  if (srcBuilt > 0 && renBuilt === 0) fatal.push("S4-dropped:no-rendered-built");
   if (srcBuilt > 0 && recall < T.recallMin) fatal.push("S1-unrendered:recall=" + metrics.recall);
   if (waterPx > 500 && waterOverlap > T.waterOverlapFatal) fatal.push("S2-water-overlap:" + metrics.waterOverlap);
   else if (waterPx > 500 && waterOverlap > T.waterOverlap) issues.push("water-overlap:" + metrics.waterOverlap);

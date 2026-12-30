@@ -23,7 +23,7 @@ sharp.concurrency(2);
 
 const BUCKET = process.env.R2_BUCKET || "globe";
 const OVERTURE_BLD_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/2026-12-16.0/buildings.pmtiles";
-const GROUND_SCHEMA = "ground-white-masked-v3";
+const GROUND_SCHEMA = "ground-white-masked-v4";
 
 function parseArgs(argv) {
   const a = {
@@ -157,16 +157,41 @@ async function buildOneCity(s3, pmBld, slug, A) {
         }
         if (!haveAny) continue;
 
-        // White out neutral land/grey building pixels, keeping ONLY dark roads/rail, blue water, and green parks/forests
+        // Classify pixels: 0 = neutral/white, 1 = green park/forest, 2 = blue water, 3 = dark road/rail
+        const cls = new Uint8Array(1024 * 1024);
         for (let p = 0; p < 1024 * 1024; p++) {
           const o = p * 3;
           const r = proxyRaw[o], g2 = proxyRaw[o + 1], b = proxyRaw[o + 2];
           const isGreen = g2 > r + 8 && g2 > b + 6;
           const isWater = b > r + 24 && b > g2 - 6 && b > 90;
           const luma = (r + g2 + b) / 3;
-          const isRoad = !isGreen && !isWater && luma < 98;
-          if (!isGreen && !isWater && !isRoad) {
-            proxyRaw[o] = 255; proxyRaw[o + 1] = 255; proxyRaw[o + 2] = 255;
+          const isRoad = !isGreen && !isWater && luma < 92;
+          if (isGreen) cls[p] = 1;
+          else if (isWater) cls[p] = 2;
+          else if (isRoad) cls[p] = 3;
+          else { proxyRaw[o] = 255; proxyRaw[o + 1] = 255; proxyRaw[o + 2] = 255; }
+        }
+        // Dilate road pixels (radius=2) into neutral/white pixels ONLY (preserving exact park & water edges)
+        // and darken to crisp charcoal (#2a2d30) so roads stay bold even when downscaled for 2x2 FLUX supertiles
+        const R = 2;
+        const dilated = new Uint8Array(1024 * 1024);
+        for (let y = 0; y < 1024; y++) {
+          const y0 = Math.max(0, y - R), y1 = Math.min(1023, y + R);
+          for (let x = 0; x < 1024; x++) {
+            if (cls[y * 1024 + x] !== 3) continue;
+            const x0 = Math.max(0, x - R), x1 = Math.min(1023, x + R);
+            for (let yy = y0; yy <= y1; yy++) {
+              const row = yy * 1024;
+              for (let xx = x0; xx <= x1; xx++) {
+                if (Math.abs(xx - x) + Math.abs(yy - y) <= R + 1) dilated[row + xx] = 1;
+              }
+            }
+          }
+        }
+        for (let p = 0; p < 1024 * 1024; p++) {
+          if (dilated[p] && (cls[p] === 0 || cls[p] === 3)) {
+            const o = p * 3;
+            proxyRaw[o] = 42; proxyRaw[o + 1] = 45; proxyRaw[o + 2] = 48;
           }
         }
 
@@ -179,7 +204,7 @@ async function buildOneCity(s3, pmBld, slug, A) {
           for (let c = 0; c < bldPaths.length; c += CHUNK) {
             const d = bldPaths.slice(c, c + CHUNK).join("");
             comps.push({
-              input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" shape-rendering="crispEdges"><path d="${d}" fill="#ffffff" fill-opacity="1" stroke="#ffffff" stroke-opacity="1" stroke-width="2.5" stroke-linejoin="miter" fill-rule="evenodd"/></svg>`),
+              input: Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" shape-rendering="crispEdges"><path d="${d}" fill="#ffffff" fill-opacity="1" stroke="#ffffff" stroke-opacity="1" stroke-width="1.5" stroke-linejoin="miter" fill-rule="evenodd"/></svg>`),
             });
           }
           img = img.composite(comps);

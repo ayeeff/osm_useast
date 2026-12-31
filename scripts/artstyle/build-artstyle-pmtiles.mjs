@@ -637,7 +637,7 @@ async function runAssemble(A) {
     if (!fluxHead) throw new Error(`FLUX ground archive missing/invalid for ${A.slug} (data/${A.slug}-2d/${A.slug}-flux-ground.pmtiles)`);
     const cur = await headOrNull(s3, destKey);
     const cm = cur?.Metadata || {};
-    if (!A.force && cm["flux-ground-etag"] === fluxHead.etag && cleanEtag(cm["source-whitebox-etag"]) === wbStamp.etag) {
+    if (!A.force && cm["flux-ground-etag"] === fluxHead.etag && cleanEtag(cm["source-whitebox-etag"]) === wbStamp.etag && String(cm["style-version"] || "") === styleVer) {
       console.log(`[${A.style} assemble] skip ${destKey}: already built for flux_ground_etag=${fluxHead.etag} source_whitebox_etag=${wbStamp.etag}`);
       return;
     }

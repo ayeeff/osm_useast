@@ -63,6 +63,11 @@ jobs:
             import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
             const VALID = new Set(["isometric", "sinosphere", "rainforest", "magical", "cyberpunk"]);
             const FLUX_SCHEMA = "flux-ground-2x2-v1";
+            const svSrc = fs.readFileSync("scripts/lib/style_versions.mjs", "utf8");
+            const svBlock = svSrc.split("STYLE_VERSIONS = {")[1].split("};")[0];
+            const styleVers = Object.fromEntries([...svBlock.matchAll(/([a-z]+):\s*"([^"]+)"/g)].map(m => [m[1], m[2]]));
+            const fgv = (svSrc.match(/FLUX_GROUND_VERSION = "([^"]+)"/) || [])[1] || "flux-v1";
+            const expectVersion = (s) => (styleVers[s] || s + "-v1") + "-" + fgv;
             const cities = "${{ inputs.cities }}".split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
             const styles = "${{ inputs.styles }}".split(",").map(s => s.trim().toLowerCase()).filter(s => VALID.has(s));
             const reqParts = Math.max(1, Math.min(64, parseInt("${{ inputs.parts }}", 10) || 16));
@@ -95,8 +100,8 @@ jobs:
               for (const style of styles) {
                 const out = await head("data/" + city + "-2d/" + city + "-" + style + "-flux.pmtiles");
                 const om = out?.Metadata || {};
-                if (!force && out && om["flux-ground-etag"] === fluxEtag && clean(om["source-whitebox-etag"]) === wbEtag) {
-                  console.log("skip (up to date: flux_ground_etag + source_whitebox_etag match):", city, style);
+                if (!force && out && om["flux-ground-etag"] === fluxEtag && clean(om["source-whitebox-etag"]) === wbEtag && String(om["style-version"] || "") === expectVersion(style)) {
+                  console.log("skip (up to date: etags + style-version match):", city, style);
                   continue;
                 }
                 for (let part = 0; part < parts; part++) workers.push({ city, style, part, parts });

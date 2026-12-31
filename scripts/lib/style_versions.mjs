@@ -7,11 +7,11 @@ export const WHITEBOX_SCHEMA_VERSION = "whitebox-topdown-v3";
 // Bump a style's version whenever its SVG exterior generator or structural look changes
 // to signal that existing archives need a full build (build-<style>-pmtiles.mjs).
 export const STYLE_VERSIONS = {
-  isometric: "isometric-v9",
-  sinosphere: "sinosphere-v9",
-  rainforest: "rainforest-v6",
-  magical: "magical-v6",
-  cyberpunk: "cyberpunk-v7",
+  isometric: "isometric-v10",
+  sinosphere: "sinosphere-v10",
+  rainforest: "rainforest-v7",
+  magical: "magical-v7",
+  cyberpunk: "cyberpunk-v8",
 };
 
 // FLUX-ground hybrid archives (`<slug>-<style>-flux.pmtiles`) keep their own version line so

@@ -432,8 +432,8 @@ async function runWorker(A) {
       else if (p.num_floors != null && Number.isFinite(Number(p.num_floors)) && Number(p.num_floors) > 0) hgt = Number(p.num_floors) * 3.2;
       else { const elong = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh)); hgt = pseudoHeight(areaM2, elong, hash2(Math.round(cx * 8), Math.round(cy * 8))); }
       hgt = Math.max(3, Math.min(450, hgt));
-      const hpx = Math.max(6, Math.min(64, hgt * 0.35));
-      const rdx = -0.16 * hpx, rdy = -hpx;
+      const hpx = Math.max(8, Math.min(84, hgt * 0.55));
+      const rdx = -0.20 * hpx, rdy = -hpx;
       const ix0 = Math.min(bx0, bx0 + rdx), ix1 = Math.max(bx1, bx1 + rdx);
       const iy0 = by0 + rdy - 36, iy1 = by1;
       if (ix1 < -6 || ix0 > 1030 || iy1 < -2 || iy0 > 1026) return null;

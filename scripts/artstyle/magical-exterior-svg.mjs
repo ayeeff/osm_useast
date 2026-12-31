@@ -89,13 +89,13 @@ function drawGhibliPitchedRoof(out, ring, rcX, rcY, roofCol, opts) {
     const ex = b.x - a.x, ey = b.y - a.y, el = Math.hypot(ex, ey) || 1;
     const nx = ori > 0 ? ey / el : -ey / el, ny = ori > 0 ? -ex / el : ex / el;
     const lit = clamp(0.32 + 0.68 * (nx * SUN.x + ny * SUN.y), 0, 1);
-    const col = mix(shade(roofCol, 0.72), mix(roofCol, M.cream, 0.26), lit);
+    const col = mix(shade(roofCol, 0.78), mix(roofCol, M.cream, 0.30), lit);
     facets.push({ a, b, ta, tb, col, ym: (a.y + b.y + ta.y + tb.y) * 0.25 });
   }
   facets.sort((u, v) => u.ym - v.ym);
   for (const fc of facets) {
     const ptsF = fc.ta === fc.tb ? [fc.a, fc.b, fc.ta] : [fc.a, fc.b, fc.tb, fc.ta];
-    out.push('<path d="' + polyD(ptsF) + '" fill="' + fc.col + '" stroke="' + M.ink + '" stroke-opacity="0.55" stroke-width="0.6" stroke-linejoin="round"/>');
+    out.push('<path d="' + polyD(ptsF) + '" fill="' + fc.col + '" stroke="' + M.ink + '" stroke-opacity="0.26" stroke-width="0.55" stroke-linejoin="round"/>');
   }
   if (useRidge) {
     out.push('<path d="M' + f1(rA.x) + "," + f1(rA.y) + "L" + f1(rB.x) + "," + f1(rB.y) + '" stroke="' + M.cream + '" stroke-width="1.0" stroke-linecap="round"/>');
@@ -147,7 +147,7 @@ export function makeExteriorSvg(seed, spec) {
       const nx = ori > 0 ? ey / el : -ey / el, ny = ori > 0 ? -ex / el : ex / el;
       if ((nx * vx + ny * vy) / vl <= 0.03) continue;
       const lit = clamp(0.35 + 0.65 * (nx * SUN.x + ny * SUN.y), 0, 1);
-      const wallCol = mix(shade(base, 0.78), mix(base, M.cream, 0.22), lit);
+      const wallCol = mix(shade(base, 0.82), mix(base, M.cream, 0.28), lit);
       const quad = [pa, pb, { x: pb.x + rdx, y: pb.y + rdy }, { x: pa.x + rdx, y: pa.y + rdy }];
       wallQuads.push(quad);
       addPoly(wallFill, wallCol, quad);
@@ -233,10 +233,11 @@ export function makeExteriorSvg(seed, spec) {
     roofOut.push('<circle cx="' + f1(rcX) + '" cy="' + f1(rcY - apexH * 1.6 - 7) + '" r="1.3" fill="' + M.goldLit + '" stroke="' + M.ink + '" stroke-width="0.45"/>');
   }
 
+  const underCol = shade(mix(roofCol, base, 0.5), 0.78);
   const under = [
-    '<path d="' + ringsD(rings) + '" fill="' + M.ink + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="1.3" stroke-linejoin="round"/>',
-    '<path d="' + wallQuads.map(polyD).join("") + '" fill="' + M.ink + '" stroke="' + M.ink + '" stroke-width="1.3" stroke-linejoin="round"/>',
-    '<path d="' + ringsD(roofRings) + '" fill="' + M.ink + '" fill-rule="evenodd" stroke="' + M.ink + '" stroke-width="1.3" stroke-linejoin="round"/>',
+    '<path d="' + ringsD(rings) + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.3" stroke-linejoin="round"/>',
+    '<path d="' + wallQuads.map(polyD).join("") + '" fill="' + underCol + '" stroke="' + underCol + '" stroke-width="1.3" stroke-linejoin="round"/>',
+    '<path d="' + ringsD(roofRings) + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.3" stroke-linejoin="round"/>',
   ];
   return (
     '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">' +

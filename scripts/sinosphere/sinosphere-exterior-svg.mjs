@@ -189,7 +189,7 @@ function drawPagodaTier(out, ring, rcX, rcY, roofCol, opts) {
           "L" + f1(ta.x) + "," + f1(ta.y) +
           "Q" + f1(hAx) + "," + f1(hAy) + " " + f1(a.x) + "," + f1(a.y) + "Z";
     }
-    out.push('<path d="' + d + '" fill="' + col + '" stroke="' + S.ink + '" stroke-opacity="0.55" stroke-width="0.55" stroke-linejoin="round"/>');
+    out.push('<path d="' + d + '" fill="' + col + '" stroke="' + S.ink + '" stroke-opacity="0.26" stroke-width="0.5" stroke-linejoin="round"/>');
 
     // Subtle tile rib lines radiating from ridge down to eave (characteristic Chinese barrel tiles)
     const nRibs = clamp(Math.floor(el / 3.4), 0, 7);
@@ -362,7 +362,7 @@ export function makeSinosphereExteriorSvg(seed, spec) {
       const ny = ori > 0 ? -ex / el : ex / el;
       if ((nx * vx + ny * vy) / vl <= 0.03) continue;
       const lit = clamp(0.32 + 0.68 * (nx * SUN.x + ny * SUN.y), 0, 1);
-      const wallCol = mix(shade(base, 0.74), mix(base, S.cream, 0.18), lit);
+      const wallCol = mix(shade(base, 0.80), mix(base, S.cream, 0.24), lit);
       const quad = [pa, pb, { x: pb.x + rdx, y: pb.y + rdy }, { x: pa.x + rdx, y: pa.y + rdy }];
       wallQuads.push(quad);
       addPoly(wallFill, wallCol, quad);
@@ -534,7 +534,7 @@ export function makeSinosphereExteriorSvg(seed, spec) {
   }
 
   // ---- ink underlay: seals whitebox AA seams around the old shell ----
-  const underCol = shade(mix(S.ink, roofCol, 0.18), 0.88);
+  const underCol = shade(mix(roofCol, base, 0.45), 0.80);
   const under = [
     '<path d="' + ringsD(rings) + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.4" stroke-linejoin="round"/>',
     '<path d="' + wallQuads.map(polyD).join("") + '" fill="' + underCol + '" stroke="' + underCol + '" stroke-width="1.4" stroke-linejoin="round"/>',

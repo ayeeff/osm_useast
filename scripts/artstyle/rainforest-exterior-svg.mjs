@@ -88,7 +88,7 @@ export function makeExteriorSvg(seed, spec) {
       const nx = ori > 0 ? ey / el : -ey / el, ny = ori > 0 ? -ex / el : ex / el;
       if ((nx * vx + ny * vy) / vl <= 0.03) continue;
       const lit = clamp(0.34 + 0.66 * (nx * SUN.x + ny * SUN.y), 0, 1);
-      const wallCol = mix(shade(base, 0.72), mix(base, R.honey, 0.25), lit);
+      const wallCol = mix(shade(base, 0.78), mix(base, R.honey, 0.30), lit);
       const quad = [pa, pb, { x: pb.x + rdx, y: pb.y + rdy }, { x: pa.x + rdx, y: pa.y + rdy }];
       wallQuads.push(quad);
       addPoly(wallFill, wallCol, quad);
@@ -200,10 +200,11 @@ export function makeExteriorSvg(seed, spec) {
   }
   }
 
+  const underCol = shade(mix(R.leafDeep, base, 0.45), 0.75);
   const under = [
-    '<path d="' + ringsD(rings) + '" fill="' + R.ink + '" fill-rule="evenodd" stroke="' + R.ink + '" stroke-width="1.3" stroke-linejoin="round"/>',
-    '<path d="' + wallQuads.map(polyD).join("") + '" fill="' + R.ink + '" stroke="' + R.ink + '" stroke-width="1.3" stroke-linejoin="round"/>',
-    '<path d="' + roofD + '" fill="' + R.ink + '" fill-rule="evenodd" stroke="' + R.ink + '" stroke-width="1.3" stroke-linejoin="round"/>',
+    '<path d="' + ringsD(rings) + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.3" stroke-linejoin="round"/>',
+    '<path d="' + wallQuads.map(polyD).join("") + '" fill="' + underCol + '" stroke="' + underCol + '" stroke-width="1.3" stroke-linejoin="round"/>',
+    '<path d="' + roofD + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.3" stroke-linejoin="round"/>',
   ];
   return (
     '<svg xmlns="http://www.w3.org/2000/svg" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + " " + H + '">' +

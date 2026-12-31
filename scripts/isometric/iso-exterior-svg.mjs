@@ -57,13 +57,10 @@ const WALL_SETS = {
     B.navy, B.navy2, B.cobalt, B.steel, B.steel2, B.indigo, B.indigo2, B.slateBlue],
 };
 const ROOF_SETS = {
-  brick: [B.grey1, mix(B.grey1, B.tan, 0.45), mix(B.grey1, B.light, 0.35), B.grey2, B.tan, B.sand, B.taupe, B.slate, B.grey3,
-    B.mauve, B.cream, B.limestone, B.rust, B.brown, B.plum],
-  stone: [B.grey1, mix(B.grey1, B.light, 0.4), B.tan, B.grey2, B.sand, B.slate, B.taupe,
-    B.limestone, B.cream, B.rose2, B.mauve, B.blueGrey2, B.buff, B.limestone2],
-  grey: [B.grey2, B.grey1, mix(B.grey1, B.light, 0.3), B.grey3, B.asphalt, B.slate, B.taupe,
-    B.mauve, B.mauve2, B.blueGrey, B.blueGrey2, B.limestone2, B.plum, B.cream],
-  dark: [B.slate, B.dark, B.asphalt, mix(B.slate, B.water, 0.4), B.grey3, B.indigo2, B.slateBlue, B.steel, B.plum2, B.navy, B.cobalt],
+  brick: [B.grey1, mix(B.grey1, B.tan, 0.45), mix(B.grey1, B.light, 0.45), B.tan, B.sand, mix(B.terracotta, B.light, 0.15), B.cream, B.limestone, B.buff, B.rust, B.brown, B.slate, B.grey3],
+  stone: [mix(B.grey1, B.light, 0.25), mix(B.grey1, B.light, 0.5), B.tan, mix(B.sand, B.light, 0.3), B.limestone, B.cream, B.rose2, B.blueGrey2, B.buff, B.limestone2, mix(B.terracotta, B.light, 0.1)],
+  grey: [mix(B.grey1, B.light, 0.35), mix(B.grey1, B.light, 0.55), B.grey1, B.tan, B.sand, B.limestone, B.cream, B.blueGrey3, B.buff, mix(B.grey2, B.light, 0.3), B.slate],
+  dark: [B.slate, mix(B.slate, B.light, 0.18), mix(B.slate, B.steel, 0.4), B.grey3, B.slateBlue, B.steel, B.indigo2, mix(B.blueGrey, B.slate, 0.4), B.plum2, B.navy],
 };
 const GLASS_DARK = [B.black, B.dark, B.slate, mix(B.dark, B.slate, 0.5), B.navy, B.navy2, B.indigo, B.indigo2, B.cobalt, B.plumDark];
 const GLASS_LIGHT = [mix(B.water, B.waterBlue, 0.35), B.water, mix(B.slate, B.water, 0.4), mix(B.water, B.light, 0.18),
@@ -91,10 +88,9 @@ const SUN = { x: 0.548, y: 0.836 };
 
 // Isometric pitched roof palette for non-skyscraper buildings (slate-blue, terracotta-red, brown, moss-green, charcoal)
 const PITCHED_ROOFS = [
-  "#2f4c63", "#3b5c75", "#263e52", "#35556e",
-  "#a1443a", "#b55346", "#85352d",
-  "#7d563c", "#664530",
-  "#4e6e3a", "#3d454c",
+  "#c8553d", "#d4704a", "#b94a35", "#e08a52", "#d69a4e", "#c9773f",
+  "#a8543c", "#8f5a3f", "#7a4c36",
+  "#5d6b74", "#4f6273", "#647d55",
 ];
 
 function simplifyRoofRing(ring, minEdge = 1.6) {
@@ -135,8 +131,8 @@ function drawIsoPitchedRoof(out, ring, rcX, rcY, roofCol, rnd) {
   const majorU = lenU >= lenV;
   const majLen = majorU ? lenU : lenV, minLen = majorU ? lenV : lenU;
   const axX = majorU ? ux : vx, axY = majorU ? uy : vy;
-  const apexH = clamp(minLen * 0.30, 2.6, 9.5);
-  const useRidge = majLen / minLen >= 1.25 && minLen >= 5;
+  const apexH = clamp(minLen * 0.32, 1.8, 9.5);
+  const useRidge = majLen / minLen >= 1.2 && minLen >= 4;
 
   // Slight eave overhang (1.04x) + subtle under-eave drop shadow
   const eaves = pts.map(p => ({ x: rcX + (p.x - rcX) * 1.04, y: rcY + (p.y - rcY) * 1.04 }));
@@ -181,7 +177,7 @@ function drawIsoPitchedRoof(out, ring, rcX, rcY, roofCol, rnd) {
   for (const fc of facets) {
     const { a, b, ta, tb, col, el, lit } = fc;
     const ptsF = ta === tb ? [a, b, ta] : [a, b, tb, ta];
-    out.push('<path d="' + polyD(ptsF) + '" fill="' + col + '" stroke="' + B.ink + '" stroke-opacity="0.45" stroke-width="0.55" stroke-linejoin="round"/>');
+    out.push('<path d="' + polyD(ptsF) + '" fill="' + col + '" stroke="' + B.ink + '" stroke-opacity="0.20" stroke-width="0.5" stroke-linejoin="round"/>');
     if (ta !== tb && (!bestFrontFacet || fc.ym > bestFrontFacet.ym)) bestFrontFacet = fc;
     // Standing-seam / shingle lines running from eave to ridge
     const nSeams = clamp(Math.floor(el / 3.8), 0, 6);
@@ -198,7 +194,7 @@ function drawIsoPitchedRoof(out, ring, rcX, rcY, roofCol, rnd) {
 
   // Pale ridge cap
   if (useRidge) {
-    out.push('<path d="M' + f1(rA.x) + "," + f1(rA.y) + "L" + f1(rB.x) + "," + f1(rB.y) + '" stroke="' + B.ink + '" stroke-width="1.5" stroke-linecap="round"/>');
+    out.push('<path d="M' + f1(rA.x) + "," + f1(rA.y) + "L" + f1(rB.x) + "," + f1(rB.y) + '" stroke="' + shade(roofCol, 0.45) + '" stroke-width="1.2" stroke-linecap="round"/>');
     out.push('<path d="M' + f1(rA.x) + "," + f1(rA.y) + "L" + f1(rB.x) + "," + f1(rB.y) + '" stroke="' + mix(roofCol, B.light, 0.50) + '" stroke-width="0.8" stroke-linecap="round"/>');
   } else {
     out.push('<circle cx="' + f1(rA.x) + '" cy="' + f1(rA.y) + '" r="0.9" fill="' + mix(roofCol, B.light, 0.55) + '" stroke="' + B.ink + '" stroke-width="0.4"/>');
@@ -278,8 +274,8 @@ export function makeExteriorSvg(seed, spec) {
       if ((nx * vx + ny * vy) / vl <= 0.03) continue;
       const lit = clamp(0.30 + 0.70 * (nx * SUN.x + ny * SUN.y), 0, 1);
       const wallCol = masonry
-        ? mix(shade(base, 0.72), mix(base, B.light, 0.16), lit)
-        : mix(shade(base, 0.86), mix(base, B.light, 0.12), lit);
+        ? mix(shade(base, 0.80), mix(base, B.light, 0.26), lit)
+        : mix(shade(base, 0.90), mix(base, B.light, 0.22), lit);
       const quad = [pa, pb, { x: pb.x + rdx, y: pb.y + rdy }, { x: pa.x + rdx, y: pa.y + rdy }];
       wallQuads.push(quad);
       addPoly(wallFill, wallCol, quad);
@@ -374,8 +370,8 @@ export function makeExteriorSvg(seed, spec) {
   const isRes = use === "residential";
   const useMansard = isRes && rStyle === "mansard" && hMeters < 55 && minDim >= 7 && areaPx >= 48;
   // Boxy pixelated isometric: keep ~45% of residential roofs flat-top with solar panels / voxel rooftop gardens!
-  const usePitched = isRes && !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 38 : 28) && minDim >= 5 && areaPx >= 28 && areaPx <= 1400 && rnd() < 0.55;
-  const green = use !== "sporting" && !usePitched && !useMansard && rw >= 9 && rh >= 9 && rnd() < (isRes ? 0.42 : 0.20);
+  const usePitched = isRes && !useMansard && rStyle !== "flat" && hMeters < (rStyle === "gable" ? 40 : 30) && minDim >= 3 && areaPx >= 14 && areaPx <= 1600 && rnd() < 0.85;
+  const green = use !== "sporting" && !usePitched && !useMansard && rw >= 9 && rh >= 9 && rnd() < (isRes ? 0.12 : 0.16);
   const roofD = ringsD(roofRings), innerD = ringsD(insetRings);
 
   if (use === "sporting") {
@@ -384,7 +380,7 @@ export function makeExteriorSvg(seed, spec) {
   } else if (useMansard) {
     const manCol = theme?.roofs ? pick(theme.roofs, rnd) : roofCol;
     const capRings = roofRings.map(r => r.map(p => ({ x: rcX + (p.x - rcX) * 0.68, y: rcY + (p.y - rcY) * 0.68 - 2.0 })));
-    roofOut.push('<path d="' + roofD + '" fill="' + shade(manCol, 0.78) + '" fill-rule="evenodd" stroke="' + B.ink + '" stroke-opacity="0.55" stroke-width="0.9" stroke-linejoin="round"/>');
+    roofOut.push('<path d="' + roofD + '" fill="' + shade(manCol, 0.78) + '" fill-rule="evenodd" stroke="' + B.ink + '" stroke-opacity="0.28" stroke-width="0.9" stroke-linejoin="round"/>');
     roofOut.push('<path d="' + ringsD(capRings) + '" fill="' + mix(manCol, B.light, 0.22) + '" fill-rule="evenodd" stroke="' + shade(manCol, 0.55) + '" stroke-width="0.8" stroke-linejoin="round"/>');
   } else if (usePitched) {
     const pitchedCol = theme?.roofs ? pick(theme.roofs, rnd) : pick(PITCHED_ROOFS, rnd);
@@ -398,8 +394,8 @@ export function makeExteriorSvg(seed, spec) {
     roofOut.push('<path d="' + innerD + '" fill="' + innerCol + '" fill-rule="evenodd" stroke="' + B.green2 + '" stroke-width="0.9"/>');
     drawVoxelRooftopGardenSvg(roofOut, rcX, rcY, rw, rh, rnd, B.ink);
   } else {
-    innerCol = mix(roofCol, B.light, 0.16);
-    roofOut.push('<path d="' + innerD + '" fill="' + innerCol + '" fill-rule="evenodd" stroke="' + shade(roofCol, 0.58) + '" stroke-width="1.0" stroke-opacity="0.9"/>');
+    innerCol = mix(roofCol, B.light, 0.26);
+    roofOut.push('<path d="' + innerD + '" fill="' + innerCol + '" fill-rule="evenodd" stroke="' + shade(roofCol, 0.58) + '" stroke-width="1.0" stroke-opacity="0.55"/>');
     // Pixel-block roof texture tiles
     const specks = 2 + Math.floor(rnd() * 4);
     for (let k = 0; k < specks; k++) {
@@ -433,7 +429,7 @@ export function makeExteriorSvg(seed, spec) {
     }
   }
   roofOut.push('<path d="' + roofD + '" fill="none" fill-rule="evenodd" stroke="' + shade(roofCol, 0.55) + '" stroke-width="1.1" stroke-linejoin="round"/>');
-  roofOut.push('<path d="' + roofD + '" fill="none" fill-rule="evenodd" stroke="' + B.ink + '" stroke-opacity="0.42" stroke-width="0.6" stroke-linejoin="round"/>');
+  roofOut.push('<path d="' + roofD + '" fill="none" fill-rule="evenodd" stroke="' + B.ink + '" stroke-opacity="0.20" stroke-width="0.6" stroke-linejoin="round"/>');
   }
 
   // ---- preserved structure: penthouse setback + spire (same geometry conditions as whitebox v2) ----
@@ -453,7 +449,7 @@ export function makeExteriorSvg(seed, spec) {
   }
 
   // ---- ink underlay: covers whitebox AA seams around the old shell (footprint + walls + roof) ----
-  const underCol = shade(mix(B.ink, roofCol, 0.2), 0.85);
+  const underCol = shade(mix(roofCol, base, 0.5), 0.78);
   const under = [];
   under.push('<path d="' + ringsD(rings) + '" fill="' + underCol + '" fill-rule="evenodd" stroke="' + underCol + '" stroke-width="1.4" stroke-linejoin="round"/>');
   under.push('<path d="' + wallQuads.map(polyD).join("") + '" fill="' + underCol + '" stroke="' + underCol + '" stroke-width="1.4" stroke-linejoin="round"/>');

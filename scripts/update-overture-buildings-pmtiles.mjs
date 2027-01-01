@@ -64,14 +64,24 @@ async function discoverLatestRelease(override) {
   return { release: stac.latest, url };
 }
 
+function normBbox(b) {
+  if (Array.isArray(b) && b.length === 4) return b.map(Number);
+  if (typeof b === 'string') {
+    const parts = b.split(',').map(Number);
+    if (parts.length === 4 && parts.every(Number.isFinite)) return parts;
+  }
+  return null;
+}
+
 function loadCityBboxes() {
   const map = new Map();
   const nbPath = path.resolve(process.cwd(), 'cities-neighborhoods.json');
   if (fs.existsSync(nbPath)) {
     const data = JSON.parse(fs.readFileSync(nbPath, 'utf8'));
     for (const c of data.cities || []) {
-      if (c?.slug && Array.isArray(c.bbox) && c.bbox.length === 4) {
-        map.set(c.slug.toLowerCase(), c.bbox.map(Number));
+      const bbox = normBbox(c?.bbox);
+      if (c?.slug && bbox) {
+        map.set(c.slug.toLowerCase(), bbox);
       }
     }
   }
@@ -80,8 +90,9 @@ function loadCityBboxes() {
     const arr = JSON.parse(fs.readFileSync(pxPath, 'utf8'));
     for (const c of arr || []) {
       const slug = (c?.city || c?.slug || '').toLowerCase();
-      if (slug && !map.has(slug) && Array.isArray(c.bbox) && c.bbox.length === 4) {
-        map.set(slug, c.bbox.map(Number));
+      const bbox = normBbox(c?.bbox);
+      if (slug && bbox && !map.has(slug)) {
+        map.set(slug, bbox);
       }
     }
   }

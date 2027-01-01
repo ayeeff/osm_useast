@@ -1,14 +1,18 @@
-name: Update Buildings PMTiles (Monthly Global Overture)
+name: Update Buildings PMTiles (On Overture Release Change)
 
-# Monthly zero-API refresh of data/<slug>-2d/buildings.pmtiles in R2 globe
+# Release-driven refresh of data/<slug>-2d/buildings.pmtiles in R2 globe
 # directly from the latest Overture Maps Global Buildings PMTiles release
-# (OSM + Microsoft + Google Open Buildings). Auto-discovers latest monthly release,
-# skips already-current cities, and takes a server-side R2 backup before overwriting.
+# (OSM + Microsoft + Google Open Buildings). Polls daily, resolves the latest
+# Overture release from S3/STAC, compares it against the overture-release
+# metadata stored on each R2 archive, and only schedules extraction for cities
+# whose archive is missing or on an older release. Overture publishes monthly,
+# so a new overture-release is picked up automatically within a day.
+# Takes a server-side R2 backup before overwriting.
 
 on:
   schedule:
-    # 22nd of every month at 04:00 UTC (shortly after Overture's mid-month release)
-    - cron: '0 4 22 * *'
+    # Daily Overture release check at 04:00 UTC (no-op unless overture-release changed)
+    - cron: '0 4 * * *'
   workflow_dispatch:
     inputs:
       cities:
@@ -46,38 +50,128 @@ permissions:
 jobs:
   plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     outputs:
       batches_json: ${{ steps.make_plan.outputs.batches_json }}
       has_batches: ${{ steps.make_plan.outputs.has_batches }}
+      release: ${{ steps.make_plan.outputs.release }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Plan city batches
+      - name: Install AWS S3 SDK
+        run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3
+      - name: Resolve Overture release and plan changed cities
         id: make_plan
+        env:
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: globe
         run: |
           node --input-type=module -e '
             import fs from "node:fs";
+            import { S3Client, HeadObjectCommand } from "@aws-sdk/client-s3";
+
+            const OVERTURE_BUCKET_URL = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com";
+            const STAC_CATALOG_URL = "https://stac.overturemaps.org/catalog.json";
+
+            async function discoverLatestRelease(override) {
+              if (override) {
+                const url = OVERTURE_BUCKET_URL + "/tiles/" + override + "/buildings.pmtiles";
+                const r = await fetch(url, { method: "HEAD" });
+                if (!r.ok) throw new Error("Overture release " + override + " buildings.pmtiles returned HTTP " + r.status);
+                return override;
+              }
+              try {
+                const resp = await fetch(OVERTURE_BUCKET_URL + "/?list-type=2&prefix=tiles/&delimiter=/");
+                if (resp.ok) {
+                  const xml = await resp.text();
+                  const releases = [...xml.matchAll(/<Prefix>tiles\/(\d{4}-\d{2}-\d{2}\.\d+)\/<\/Prefix>/g)]
+                    .map((m) => m[1])
+                    .sort()
+                    .reverse();
+                  for (const rel of releases) {
+                    const h = await fetch(OVERTURE_BUCKET_URL + "/tiles/" + rel + "/buildings.pmtiles", { method: "HEAD" });
+                    if (h.ok) return rel;
+                  }
+                }
+              } catch (e) {
+                console.warn("S3 prefix discovery failed, trying STAC catalog:", e.message);
+              }
+              const stac = await fetch(STAC_CATALOG_URL).then((r) => r.json());
+              if (!stac || !stac.latest) throw new Error("Could not determine latest Overture release from S3 or STAC");
+              const h = await fetch(OVERTURE_BUCKET_URL + "/tiles/" + stac.latest + "/buildings.pmtiles", { method: "HEAD" });
+              if (!h.ok) throw new Error("STAC latest " + stac.latest + " buildings.pmtiles returned HTTP " + h.status);
+              return stac.latest;
+            }
+
+            const releaseInput = "${{ inputs.release }}".trim();
+            const release = await discoverLatestRelease(releaseInput);
+
             const scope = "${{ inputs.scope }}" || "proxyinput";
+            const filter = "${{ inputs.cities }}".split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+            const bsz = Math.max(1, Number("${{ inputs.batch_size }}") || 6);
+            const force = "${{ inputs.force }}" === "true";
+
             let all = [];
             if (scope === "proxyinput" && fs.existsSync("scripts/proxyinput-cities.json")) {
-              all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8")).map(c => (c.city || c.slug || "").toLowerCase()).filter(Boolean);
+              all = JSON.parse(fs.readFileSync("scripts/proxyinput-cities.json", "utf8")).map((c) => (c.city || c.slug || "").toLowerCase()).filter(Boolean);
             } else if (fs.existsSync("cities-neighborhoods.json")) {
-              all = JSON.parse(fs.readFileSync("cities-neighborhoods.json", "utf8")).cities.map(c => c.slug.toLowerCase());
+              all = JSON.parse(fs.readFileSync("cities-neighborhoods.json", "utf8")).cities.map((c) => c.slug.toLowerCase());
             }
-            const filter = "${{ inputs.cities }}".split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
-            const selected = filter.length ? all.filter(c => filter.includes(c)) : all;
-            const bsz = Math.max(1, Number("${{ inputs.batch_size }}") || 6);
+            const selected = filter.length ? all.filter((c) => filter.includes(c)) : all;
+
+            const bucket = process.env.R2_BUCKET || "globe";
+            const accountId = process.env.CF_ACCOUNT_ID || process.env.R2_DATALAKE_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID;
+            const endpoint = process.env.R2_ENDPOINT || (accountId ? "https://" + accountId + ".r2.cloudflarestorage.com" : "");
+            const accessKeyId = process.env.R2_ACCESS_KEY_ID || process.env.R2_DATALAKE_ACCESS_KEY_ID;
+            const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY || process.env.R2_DATALAKE_SECRET_ACCESS_KEY;
+            if (!endpoint || !accessKeyId || !secretAccessKey) throw new Error("Missing R2 credentials (CF_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY)");
+            const s3 = new S3Client({ region: "auto", endpoint, credentials: { accessKeyId, secretAccessKey } });
+
+            async function currentRelease(slug) {
+              try {
+                const r = await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: "data/" + slug + "-2d/buildings.pmtiles" }));
+                return (r.Metadata && r.Metadata["overture-release"]) || "";
+              } catch (e) {
+                if (e && e.$metadata && e.$metadata.httpStatusCode === 404) return "";
+                throw e;
+              }
+            }
+
+            const stale = [];
+            let cursor = 0;
+            const CONC = 10;
+            async function worker() {
+              while (true) {
+                const i = cursor++;
+                if (i >= selected.length) return;
+                const slug = selected[i];
+                let cur = "";
+                try {
+                  cur = await currentRelease(slug);
+                } catch (e) {
+                  console.warn("HEAD failed for " + slug + ":", e.message || e);
+                  cur = "";
+                }
+                if (force || cur !== release) stale.push(slug);
+              }
+            }
+            await Promise.all(Array.from({ length: CONC }, () => worker()));
+            stale.sort();
+
             const batches = [];
-            for (let i = 0; i < selected.length; i += bsz) {
-              const slice = selected.slice(i, i + bsz);
-              batches.push({ id: `b${batches.length}`, slugs: slice.join(",") });
+            for (let i = 0; i < stale.length; i += bsz) {
+              const slice = stale.slice(i, i + bsz);
+              batches.push({ id: "b" + batches.length, slugs: slice.join(",") });
             }
-            console.log(`Planned ${batches.length} batches for ${selected.length} cities (scope=${scope})`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `batches_json=${JSON.stringify(batches)}\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_batches=${batches.length > 0}\n`);
+            console.log("Overture release " + release + ": " + stale.length + "/" + selected.length + " cities need update (scope=" + scope + ", force=" + force + ")");
+            if (stale.length > 0 && stale.length <= 30) console.log("Stale cities: " + stale.join(", "));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "batches_json=" + JSON.stringify(batches) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_batches=" + (batches.length > 0) + "\n");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "release=" + release + "\n");
           '
 
   update:
@@ -109,8 +203,8 @@ jobs:
           R2_BUCKET: globe
         run: |
           EXTRA_ARGS=""
-          if [ -n "${{ inputs.release }}" ]; then EXTRA_ARGS="$EXTRA_ARGS --release ${{ inputs.release }}"; fi
           if [ "${{ inputs.force }}" = "true" ]; then EXTRA_ARGS="$EXTRA_ARGS --force"; fi
           node scripts/update-overture-buildings-pmtiles.mjs \
             --slugs "${{ matrix.batch.slugs }}" \
+            --release "${{ needs.plan.outputs.release }}" \
             $EXTRA_ARGS

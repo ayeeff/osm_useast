@@ -184,7 +184,7 @@ async function main() {
         execFileSync(
           args.pmtilesBin,
           ['extract', url, outFile, `--bbox=${bboxArg}`, `--maxzoom=${args.maxZoom}`],
-          { stdio: 'inherit', timeout: 600_000 }
+          { stdio: 'inherit', timeout: Number(process.env.OVERTURE_EXTRACT_TIMEOUT_MS) || 600_000 }
         );
 
         const sizeBytes = verifyPmtilesMagic(outFile);

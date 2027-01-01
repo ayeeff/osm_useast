@@ -47,10 +47,22 @@ jobs:
                   by_slug[slug] = {'slug': slug, 'extract': ext, 'bbox': bbox, 'alias': None}
 
           # Known aliases / missing big-city overrides / US-South region fixes
-          US_SOUTH = {'fortlauderdale', 'miami', 'atlanta', 'dallas', 'houston', 'austin'}
+          US_SOUTH = {
+              'fortlauderdale', 'miami', 'atlanta', 'dallas', 'houston', 'austin',
+              'baltimore', 'charlotte', 'naples', 'nashville', 'neworleans', 'orlando', 'sanantonio', 'tampa'
+          }
           for s in US_SOUTH:
               if s in by_slug:
                   by_slug[s]['extract'] = 'us-south'
+          EXTRA_CITIES = {
+              'neworleans': {'slug': 'neworleans', 'extract': 'us-south', 'bbox': [-90.25595, 29.88982, -89.9204, 30.06354], 'alias': None},
+              'sanantonio': {'slug': 'sanantonio', 'extract': 'us-south', 'bbox': [-98.84197, 29.2085, -98.28337, 29.72917], 'alias': None},
+              'moscow': {'slug': 'moscow', 'extract': 'russia/central-fed-district', 'bbox': [36.8042, 55.2916, 38.4302, 56.2067], 'alias': None},
+              'saintpetersburg': {'slug': 'saintpetersburg', 'extract': 'russia/northwestern-fed-district', 'bbox': [29.8608, 59.4786, 30.8716, 60.3813], 'alias': None},
+          }
+          for s, cfg in EXTRA_CITIES.items():
+              if s not in by_slug:
+                  by_slug[s] = cfg
           if 'hochiminhcity' in by_slug and 'hochiminh' not in by_slug:
               e = dict(by_slug['hochiminhcity'])
               e['slug'] = 'hochiminh'
@@ -77,7 +89,7 @@ jobs:
               by_ext.setdefault(item['extract'], []).append(item)
 
           groups = []
-          CHUNK = 10
+          CHUNK = 4
           for ext, items in sorted(by_ext.items()):
               for i in range(0, len(items), CHUNK):
                   chunk = items[i:i+CHUNK]
@@ -154,7 +166,13 @@ jobs:
           SIZE=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$SOURCE_KEY" \
             --query 'ContentLength' --output text 2>/dev/null) || SIZE=""
           if [ -z "$SIZE" ] || [ "$SIZE" = "None" ]; then
-            echo "::warning::s3://$R2_BUCKET/$SOURCE_KEY not found, skipping group."
+            GF_URL="https://download.geofabrik.de/${EXTRACT}-latest.osm.pbf"
+            echo "s3://$R2_BUCKET/$SOURCE_KEY not found; downloading from Geofabrik: $GF_URL"
+            if curl -fSL --retry 3 --retry-delay 5 -o "work/src.osm.pbf" "$GF_URL"; then
+              echo "ok=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Failed to fetch both R2 $SOURCE_KEY and $GF_URL, skipping group."
             echo "ok=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi

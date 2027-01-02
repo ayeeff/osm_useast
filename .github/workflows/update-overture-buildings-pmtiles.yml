@@ -192,7 +192,7 @@ jobs:
       - name: Install go-pmtiles CLI
         run: |
           curl -sSL "https://github.com/protomaps/go-pmtiles/releases/download/v1.27.2/go-pmtiles_1.27.2_Linux_x86_64.tar.gz" | tar -xz -C /usr/local/bin pmtiles
-          pmtiles --version
+          pmtiles version
       - name: Install AWS S3 SDK
         run: npm install --no-save --no-audit --no-fund @aws-sdk/client-s3 @aws-sdk/lib-storage
       - name: Update buildings.pmtiles batch ${{ matrix.batch.id }} (${{ matrix.batch.slugs }})
